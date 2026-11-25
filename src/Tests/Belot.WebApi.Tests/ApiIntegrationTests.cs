@@ -603,6 +603,39 @@ public sealed class ApiIntegrationTests : IDisposable
     }
 
     [Fact]
+    public async Task SoloHumanIsAskedForForcedCardsUntilTheLastCardAndBotsKeepPlaying()
+    {
+        var forcedStops = 0;
+        var automaticLastCards = 0;
+        for (var game = 0; game < 2; game++)
+        {
+            var state = await this.CreateGameAsync(new CreateGameRequest { North = "beginner", East = "beginner", West = "beginner" });
+            for (var step = 0; step < 1600 && !state.IsFinished; step++)
+            {
+                Assert.Equal("South", state.ToMove);
+                if (state.Decision == "PlayCard")
+                {
+                    Assert.True(state.Hand.Count > 1, "A human's last card must be played automatically.");
+                    if (state.PlayableCards.Count == 1)
+                    {
+                        forcedStops++;
+                    }
+                }
+
+                var result = await this.SubmitFirstAvailableActionAsync(state);
+                automaticLastCards += result.Events.Count(gameEvent =>
+                    gameEvent.Type == "card" && gameEvent.Seat == "South" && gameEvent.Automatic == true);
+                state = result.State;
+            }
+
+            Assert.True(state.IsFinished);
+        }
+
+        Assert.True(forcedStops > 0, "No forced-card human decision was observed.");
+        Assert.True(automaticLastCards > 0, "The human's final card was never played automatically.");
+    }
+
+    [Fact]
     public void MasterProfileCreatesNeuralMaster()
     {
         Assert.IsType<ClaudePlayerNeural>(BotProfiles.Create("master"));

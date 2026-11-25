@@ -793,6 +793,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
     private static ActiveMultiplayerGame CreateGame(MultiplayerRoom room)
     {
         var players = new IPlayer?[4];
+        var humanSeats = PlayerPosition.Unknown;
         var bots = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var seat in room.Seats)
         {
@@ -803,6 +804,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
                     throw new InvalidOperationException($"Human seat {seat.Position} also has a bot profile.");
                 }
 
+                humanSeats |= seat.Position;
                 continue;
             }
 
@@ -816,6 +818,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         {
             FirstToPlay = PlayerPosition.South,
             RecordHistory = true,
+            HumanSeats = humanSeats,
         });
         match.Start();
         return new ActiveMultiplayerGame(room.RoomId, room, match, bots, players);

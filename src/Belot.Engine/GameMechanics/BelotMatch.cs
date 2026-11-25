@@ -51,7 +51,7 @@
 
         private readonly bool recordHistory;
 
-        private readonly PlayerPosition manualCardPlaySeats;
+        private readonly CardPlaySeats cardPlaySeats = new CardPlaySeats();
 
         private readonly bool manualRoundProgression;
 
@@ -95,7 +95,8 @@
                 (options ?? new BelotMatchOptions()).RecordHistory,
                 (options ?? new BelotMatchOptions()).ManualCardPlaySeats,
                 (options ?? new BelotMatchOptions()).ManualRoundProgression,
-                (options ?? new BelotMatchOptions()).DealOrderProvider)
+                (options ?? new BelotMatchOptions()).DealOrderProvider,
+                (options ?? new BelotMatchOptions()).HumanSeats)
         {
         }
 
@@ -107,7 +108,8 @@
             bool recordHistory = false,
             PlayerPosition manualCardPlaySeats = PlayerPosition.Unknown,
             bool manualRoundProgression = false,
-            Func<int, IReadOnlyList<Card>> dealOrderProvider = null)
+            Func<int, IReadOnlyList<Card>> dealOrderProvider = null,
+            PlayerPosition humanSeats = PlayerPosition.Unknown)
         {
             if (firstToPlay != PlayerPosition.South && firstToPlay != PlayerPosition.East
                                                     && firstToPlay != PlayerPosition.North
@@ -120,11 +122,23 @@
             this.deck = deck;
             this.scriptedRounds = scriptedRounds;
             this.recordHistory = recordHistory;
-            this.manualCardPlaySeats = manualCardPlaySeats;
+            this.cardPlaySeats.Manual = manualCardPlaySeats;
+            this.cardPlaySeats.Human = humanSeats;
             this.manualRoundProgression = manualRoundProgression;
             this.dealOrderProvider = dealOrderProvider;
             this.firstInRound = firstToPlay;
         }
+
+        /// <summary>Gets the seats currently controlled by people; see <see cref="BelotMatchOptions.HumanSeats"/>.</summary>
+        public PlayerPosition HumanSeats => this.cardPlaySeats.Human;
+
+        /// <summary>
+        /// Changes which seats are controlled by people, for example when a bot replaces a person
+        /// or the other way round. It affects the decisions reached from now on: a decision already
+        /// waiting stays (a bot that replaces a person simply plays the forced card it is asked for).
+        /// </summary>
+        /// <param name="humanSeats">The seats (flags) a single legal card must not be played for automatically.</param>
+        public void SetHumanSeats(PlayerPosition humanSeats) => this.cardPlaySeats.Human = humanSeats;
 
         /// <summary>Gets South-North's game points.</summary>
         public int SouthNorthPoints { get; private set; }
@@ -742,7 +756,7 @@
                 this.EastWestPoints,
                 this.HangingPoints,
                 this.recordHistory,
-                this.manualCardPlaySeats,
+                this.cardPlaySeats,
                 this.dealOrderProvider?.Invoke(this.roundNumber));
         }
 

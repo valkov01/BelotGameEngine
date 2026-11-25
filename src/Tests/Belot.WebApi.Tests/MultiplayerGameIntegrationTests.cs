@@ -424,6 +424,7 @@ public sealed class MultiplayerGameIntegrationTests : IDisposable
             .Select(seat => seat.Seat.ToString())
             .ToHashSet(StringComparer.Ordinal);
         var events = new HashSet<string>(StringComparer.Ordinal);
+        var forcedCardStops = 0;
         var sawAutomaticBotAction = false;
         MultiplayerGameSnapshotDto snapshot = await this.GetSnapshotAsync(gameId, room.Members[PlayerPosition.South]);
 
@@ -432,6 +433,12 @@ public sealed class MultiplayerGameIntegrationTests : IDisposable
             var currentSeat = Enum.Parse<PlayerPosition>(snapshot.State.ToMove);
             Assert.True(room.Members.TryGetValue(currentSeat, out var currentUserId), $"Unexpected bot turn: {currentSeat}.");
             snapshot = await this.GetSnapshotAsync(gameId, currentUserId!);
+            if (snapshot.State.Decision == "PlayCard")
+            {
+                Assert.True(snapshot.State.Hand.Count > 1, "A human's last card must be played automatically.");
+                forcedCardStops += snapshot.State.PlayableCards.Count == 1 ? 1 : 0;
+            }
+
             var action = this.CreateAction(snapshot, Guid.NewGuid().ToString("N"));
             using var response = await this.SendActionAsync(gameId, currentUserId!, action);
             Assert.True(
@@ -471,6 +478,7 @@ public sealed class MultiplayerGameIntegrationTests : IDisposable
         Assert.Contains("trick", events);
         Assert.Contains("deal-ended", events);
         Assert.Equal(botSeats.Count > 0, sawAutomaticBotAction);
+        Assert.True(forcedCardStops > 0, "No forced-card human decision was observed.");
         Assert.Equal(snapshot.State.SouthNorthPoints, snapshot.State.PreviousRounds.Sum(round => round.SouthNorthPoints));
         Assert.Equal(snapshot.State.EastWestPoints, snapshot.State.PreviousRounds.Sum(round => round.EastWestPoints));
         Assert.All(

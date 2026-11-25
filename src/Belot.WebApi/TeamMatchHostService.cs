@@ -868,8 +868,24 @@ internal sealed partial class TeamMatchLobbyService
             room.Game.GetSeatView(table, publicView.ToMove));
     }
 
+    private static void SyncHumanSeats(RoomState room, int table)
+    {
+        var humanSeats = PlayerPosition.Unknown;
+        foreach (var seat in room.Seats)
+        {
+            // Empty seats count as human: no forced card is played for a replacement yet to arrive.
+            if (seat.Table == table && seat.BotProfileId == null)
+            {
+                humanSeats |= seat.Position;
+            }
+        }
+
+        room.Game?.SetHumanSeats(table, humanSeats);
+    }
+
     private void ScheduleAssignedBots(RoomState room, int table)
     {
+        SyncHumanSeats(room, table);
         if (room.Game == null || room.Actions == null || room.Game.IsFinished
             || TablePaused(room, table) || room.BotAutomationFailed[table]
             || room.Game.IsAwaitingSharedBoundary(table))

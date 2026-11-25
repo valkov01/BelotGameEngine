@@ -271,6 +271,166 @@ public sealed class TeamMatchBotAutomationTests
         Assert.NotNull(rooms.TryAcquireBotDecision());
     }
 
+    [Fact]
+    public void HumanIsAskedForForcedCardsUntilTheFinalCardWhileBotsKeepPlaying()
+    {
+        var rooms = CreateRooms();
+        var (matchId, host) = StartOneHumanMatch(rooms);
+        var forcedStops = 0;
+        var humanCardDecisions = 0;
+        TeamMatchGameSnapshotDto game;
+        for (var step = 0; ; step++)
+        {
+            Assert.True(step < 4000, "The match did not finish.");
+            DriveBots(rooms);
+            game = rooms.GetPrivateGame(matchId, host).Game!;
+            if (game.State.IsFinished)
+            {
+                break;
+            }
+
+            Assert.Equal("South", game.State.ToMove);
+            if (game.State.Decision == "PlayCard")
+            {
+                humanCardDecisions++;
+                Assert.True(game.State.Hand.Count > 1, "A human's last card must be played automatically.");
+                forcedStops += game.State.PlayableCards.Count == 1 ? 1 : 0;
+            }
+
+            SubmitFirstAvailableAction(rooms, matchId, host, game);
+        }
+
+        Assert.True(forcedStops > 0, "No forced-card human decision was observed.");
+        Assert.Equal(4 * 7, humanCardDecisions);
+    }
+
+    [Fact]
+    public void ReplacementHumanWaitsOnAForcedCardAndALaterBotPlaysIt()
+    {
+        var rooms = CreateRooms();
+        var (matchId, host) = StartOneHumanMatch(rooms);
+        var replacement = Guid.NewGuid().ToString();
+        var invited = rooms.InviteReplacement(
+            matchId,
+            host,
+            new InviteTeamMatchReplacementRequest(2, PlayerPosition.South, replacement));
+        Assert.Equal(TeamMatchLobbyStatus.Success, invited.Status);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.AcceptReplacement(matchId, replacement, invited.Invitation!.InvitationId).Status);
+
+        var found = false;
+        for (var step = 0; step < 4000 && !found; step++)
+        {
+            DriveBots(rooms);
+            var acted = false;
+            var hostGame = rooms.GetPrivateGame(matchId, host).Game!;
+            if (!hostGame.State.IsFinished && hostGame.State.ToMove == "South")
+            {
+                SubmitFirstAvailableAction(rooms, matchId, host, hostGame);
+                acted = true;
+            }
+
+            var replacementGame = rooms.GetPrivateGame(matchId, replacement).Game!;
+            if (replacementGame.State.IsFinished || replacementGame.State.ToMove != "South")
+            {
+                Assert.True(acted, "Neither human is to move.");
+                continue;
+            }
+
+            if (replacementGame.State.Decision == "PlayCard"
+                && replacementGame.State.PlayableCards.Count == 1)
+            {
+                Assert.True(replacementGame.State.Hand.Count > 1);
+                found = true;
+            }
+            else
+            {
+                SubmitFirstAvailableAction(rooms, matchId, replacement, replacementGame);
+            }
+        }
+
+        Assert.True(found, "The replacement human never faced a forced card.");
+        Assert.Null(DriveBots(rooms, lease => lease.Table == 2));
+
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Kick(matchId, host, new KickTeamMatchPlayerRequest(2, PlayerPosition.South)).Status);
+        Assert.Null(DriveBots(rooms, lease => lease.Table == 2));
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.AssignReplacementBot(
+                matchId,
+                host,
+                new AssignTeamMatchReplacementBotRequest(2, PlayerPosition.South, "skilled")).Status);
+
+        var botLease = DriveBots(
+            rooms,
+            lease => lease.Table == 2 && lease.Seat == PlayerPosition.South);
+        Assert.NotNull(botLease);
+        Assert.Equal(BelotDecision.PlayCard, botLease!.Decision);
+        Assert.Single(botLease.View.PlayableCards);
+        Assert.Equal(
+            TeamMatchBotCommitResult.Accepted,
+            rooms.TryCommitBotDecision(botLease, botLease.Player.Decide(botLease.View)));
+    }
+
+    // Commits every pending bot decision; returns the first lease that satisfies stop, uncommitted.
+    private static TeamMatchBotDecisionLease? DriveBots(
+        TeamMatchLobbyService rooms,
+        Func<TeamMatchBotDecisionLease, bool>? stop = null)
+    {
+        for (var step = 0; step < 20_000; step++)
+        {
+            var lease = rooms.TryAcquireBotDecision();
+            if (lease == null)
+            {
+                return null;
+            }
+
+            if (stop != null && stop(lease))
+            {
+                return lease;
+            }
+
+            Assert.Equal(
+                TeamMatchBotCommitResult.Accepted,
+                rooms.TryCommitBotDecision(lease, lease.Player.Decide(lease.View)));
+        }
+
+        throw new InvalidOperationException("Bots did not settle.");
+    }
+
+    private static void SubmitFirstAvailableAction(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string userId,
+        TeamMatchGameSnapshotDto game)
+    {
+        var state = game.State;
+        var action = state.Decision switch
+        {
+            "Bid" => new GameActionRequest { Bid = state.AvailableBids[0] },
+            "Announce" => new GameActionRequest
+            {
+                Announces = state.AvailableAnnounces
+                    .Select(announce => new AnnounceRequest { Type = announce.Type, Card = announce.Card })
+                    .ToArray(),
+            },
+            "PlayCard" => new GameActionRequest
+            {
+                Card = state.PlayableCards[0],
+                Belote = state.BeloteCards.Contains(state.PlayableCards[0]),
+            },
+            _ => throw new InvalidOperationException($"Unexpected decision: {state.Decision}."),
+        };
+        var submitted = rooms.SubmitHumanAction(
+            matchId,
+            userId,
+            new TeamMatchHumanActionRequest(game.Revision, Guid.NewGuid().ToString("N"), action));
+        Assert.Equal(TeamMatchLobbyStatus.Success, submitted.Status);
+    }
+
     private static TeamMatchLobbyService CreateRooms(
         Func<string, IPlayer>? createBot = null,
         int maximumActiveMatches = 20)
