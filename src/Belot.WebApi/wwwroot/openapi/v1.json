@@ -1112,12 +1112,13 @@
       },
       "Announce": {
         "type": "object",
-        "required": ["seat", "type", "card", "isScored"],
+        "required": ["seat", "type", "card", "isScored", "scoredPoints"],
         "properties": {
           "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
           "type": { "type": "string", "enum": ["Belot", "SequenceOf3", "SequenceOf4", "SequenceOf5", "SequenceOf6", "SequenceOf7", "SequenceOf8", "FourOfAKind", "FourNines", "FourJacks"] },
           "card": { "allOf": [{ "$ref": "#/components/schemas/Card" }], "nullable": true },
-          "isScored": { "type": "boolean", "nullable": true }
+          "isScored": { "type": "boolean", "nullable": true },
+          "scoredPoints": { "type": "integer", "nullable": true, "description": "Points this announcement contributed to the completed deal; zero when not scored and null before the result is known." }
         }
       },
       "PlayedCard": {
@@ -1139,7 +1140,7 @@
       },
       "RoundSummary": {
         "type": "object",
-        "required": ["roundNumber", "contract", "southNorthPoints", "eastWestPoints", "southNorthTotalInRoundPoints", "eastWestTotalInRoundPoints", "hangingPoints", "bids", "announces", "tricks"],
+        "required": ["roundNumber", "contract", "southNorthPoints", "eastWestPoints", "southNorthTotalInRoundPoints", "eastWestTotalInRoundPoints", "hangingPoints", "bids", "announces", "tricks", "contractOutcome", "southNorthAnnouncePoints", "eastWestAnnouncePoints", "southNorthTrickPoints", "eastWestTrickPoints", "southNorthCapotPoints", "eastWestCapotPoints"],
         "properties": {
           "roundNumber": { "type": "integer" },
           "contract": { "$ref": "#/components/schemas/Bid" },
@@ -1150,7 +1151,14 @@
           "hangingPoints": { "type": "integer" },
           "bids": { "type": "array", "items": { "$ref": "#/components/schemas/Bid" } },
           "announces": { "type": "array", "items": { "$ref": "#/components/schemas/Announce" } },
-          "tricks": { "type": "array", "items": { "$ref": "#/components/schemas/Trick" } }
+          "tricks": { "type": "array", "items": { "$ref": "#/components/schemas/Trick" } },
+          "contractOutcome": { "type": "string", "enum": ["Successful", "Unsuccessful", "Hanging", "PassedOut"] },
+          "southNorthAnnouncePoints": { "type": "integer", "description": "South-North's scored announcement points before awarding or rounding." },
+          "eastWestAnnouncePoints": { "type": "integer", "description": "East-West's scored announcement points before awarding or rounding." },
+          "southNorthTrickPoints": { "type": "integer", "description": "South-North's card and last-trick points after any No Trumps multiplier." },
+          "eastWestTrickPoints": { "type": "integer", "description": "East-West's card and last-trick points after any No Trumps multiplier." },
+          "southNorthCapotPoints": { "type": "integer", "description": "South-North's capot bonus (90 when awarded, otherwise zero)." },
+          "eastWestCapotPoints": { "type": "integer", "description": "East-West's capot bonus (90 when awarded, otherwise zero)." }
         }
       },
       "GameState": {

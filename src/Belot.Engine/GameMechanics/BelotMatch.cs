@@ -471,7 +471,7 @@
                 Deal = round.DealOrder ?? Array.Empty<Card>(),
                 Bids = CopyBids(round.Auction.Bids),
                 Contract = new Bid(round.Auction.Contract.Player, round.Auction.Contract.Type),
-                Announces = ToBelotAnnounces(round.Tricks?.Announces, PlayerPosition.Unknown, true),
+                Announces = ToBelotAnnounces(round.Tricks?.Announces, PlayerPosition.Unknown, true, result?.AnnouncePoints),
                 Tricks = BuildTricks(round.Tricks, !round.IsFinished),
                 Result = result == null ? null : BuildSummary(round, result),
             };
@@ -481,20 +481,35 @@
             new BelotRoundSummary
             {
                 Contract = new Bid(result.Contract.Player, result.Contract.Type),
+                ContractOutcome = result.ContractOutcome,
+                SouthNorthAnnouncePoints = result.SouthNorthAnnouncePoints,
+                EastWestAnnouncePoints = result.EastWestAnnouncePoints,
+                SouthNorthTrickPoints = result.SouthNorthTrickPoints,
+                EastWestTrickPoints = result.EastWestTrickPoints,
+                SouthNorthCapotPoints = result.SouthNorthCapotPoints,
+                EastWestCapotPoints = result.EastWestCapotPoints,
                 SouthNorthPoints = result.SouthNorthPoints,
                 EastWestPoints = result.EastWestPoints,
                 SouthNorthTotalInRoundPoints = result.SouthNorthTotalInRoundPoints,
                 EastWestTotalInRoundPoints = result.EastWestTotalInRoundPoints,
                 NoTricksForOneOfTheTeams = result.NoTricksForOneOfTheTeams,
                 HangingPoints = result.HangingPoints,
-                Announces = ToBelotAnnounces(round.Tricks?.Announces, PlayerPosition.Unknown, true),
+                Announces = ToBelotAnnounces(
+                    round.Tricks?.Announces,
+                    PlayerPosition.Unknown,
+                    true,
+                    result.AnnouncePoints),
                 Bids = CopyBids(round.Auction.Bids),
                 Tricks = BuildTricks(round.Tricks, false),
             };
 
         // The declared combinations as a seat sees them: every card and score once the deal is
         // over; before, only its own combinations' cards and the belotes' (played in the open).
-        private static BelotAnnounce[] ToBelotAnnounces(List<Announce> announces, PlayerPosition seat, bool reveal)
+        private static BelotAnnounce[] ToBelotAnnounces(
+            List<Announce> announces,
+            PlayerPosition seat,
+            bool reveal,
+            IReadOnlyList<int> scoredPoints = null)
         {
             if (announces == null)
             {
@@ -512,6 +527,7 @@
                     Type = announce.Type,
                     Card = shown ? announce.Card : null,
                     IsScored = reveal || announce.Type == AnnounceType.Belot ? announce.IsActive : null,
+                    ScoredPoints = scoredPoints == null ? null : scoredPoints[i],
                 };
             }
 

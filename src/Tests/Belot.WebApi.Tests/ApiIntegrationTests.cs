@@ -6,6 +6,8 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 
 using Belot.AI.ClaudePlayer;
+using Belot.Engine.Game;
+using Belot.Engine.GameMechanics;
 using Belot.Engine.Players;
 
 using Xunit;
@@ -851,6 +853,41 @@ public sealed class ApiIntegrationTests : IDisposable
             {
                 Assert.Equal(8, round.Tricks.Count);
                 Assert.Equal(32, round.Tricks.Sum(trick => trick.Cards.Count));
+                Assert.Contains(round.ContractOutcome, new[] { "Successful", "Unsuccessful", "Hanging" });
+                var southNorthAnnouncePoints = round.Announces
+                    .Where(announce => announce.Seat is "South" or "North")
+                    .Sum(announce => announce.ScoredPoints);
+                var eastWestAnnouncePoints = round.Announces
+                    .Where(announce => announce.Seat is "East" or "West")
+                    .Sum(announce => announce.ScoredPoints);
+                Assert.Equal(southNorthAnnouncePoints, round.SouthNorthAnnouncePoints);
+                Assert.Equal(eastWestAnnouncePoints, round.EastWestAnnouncePoints);
+                Assert.Equal(
+                    round.SouthNorthTotalInRoundPoints,
+                    southNorthAnnouncePoints
+                    + round.SouthNorthTrickPoints
+                    + round.SouthNorthCapotPoints);
+                Assert.Equal(
+                    round.EastWestTotalInRoundPoints,
+                    eastWestAnnouncePoints
+                    + round.EastWestTrickPoints
+                    + round.EastWestCapotPoints);
+            });
+        Assert.All(
+            state.PreviousRounds.SelectMany(round => round.Announces),
+            announce =>
+            {
+                Assert.NotNull(announce.IsScored);
+                Assert.NotNull(announce.ScoredPoints);
+                Assert.Equal(announce.IsScored == true ? announce.Type switch
+                {
+                    "Belot" or "SequenceOf3" => 20,
+                    "SequenceOf4" => 50,
+                    "SequenceOf5" or "SequenceOf6" or "SequenceOf7" or "SequenceOf8" or "FourOfAKind" => 100,
+                    "FourNines" => 150,
+                    "FourJacks" => 200,
+                    _ => 0,
+                } : 0, announce.ScoredPoints);
             });
 
         var finishedJson = JsonSerializer.Serialize(state, new JsonSerializerOptions(JsonSerializerDefaults.Web));
@@ -859,6 +896,33 @@ public sealed class ApiIntegrationTests : IDisposable
 
         var finishedAction = await this.PostActionAsync(state.GameId, new { bid = "Pass" });
         Assert.Equal(HttpStatusCode.Conflict, finishedAction.StatusCode);
+    }
+
+    [Fact]
+    public void PassedOutRoundIsMappedWithACompleteApiBreakdown()
+    {
+        var match = new BelotMatch(new BelotMatchOptions { ManualRoundProgression = true });
+        match.Start();
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.Equal(BelotActResult.Ok, match.Act(match.ToMove, BelotAction.Bid(BidType.Pass)));
+        }
+
+        var state = ApiMapper.ToState(
+            "passed-out",
+            new Dictionary<string, string>(),
+            match.GetView(PlayerPosition.South));
+        var round = Assert.Single(state.PreviousRounds);
+
+        Assert.Equal("PassedOut", round.ContractOutcome);
+        Assert.Equal(0, round.SouthNorthAnnouncePoints);
+        Assert.Equal(0, round.EastWestAnnouncePoints);
+        Assert.Equal(0, round.SouthNorthTrickPoints);
+        Assert.Equal(0, round.EastWestTrickPoints);
+        Assert.Equal(0, round.SouthNorthCapotPoints);
+        Assert.Equal(0, round.EastWestCapotPoints);
+        Assert.Empty(round.Announces);
+        Assert.Empty(round.Tricks);
     }
 
     [Fact]

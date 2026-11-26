@@ -128,6 +128,20 @@
             Assert.Equal(expectedEastWestTotalInRoundPoints, score.EastWestTotalInRoundPoints);
             Assert.False(score.NoTricksForOneOfTheTeams);
             Assert.Equal(0, score.HangingPoints);
+            Assert.Equal(
+                score.SouthNorthTotalInRoundPoints,
+                score.SouthNorthAnnouncePoints + score.SouthNorthTrickPoints + score.SouthNorthCapotPoints);
+            Assert.Equal(
+                score.EastWestTotalInRoundPoints,
+                score.EastWestAnnouncePoints + score.EastWestTrickPoints + score.EastWestCapotPoints);
+            Assert.Equal(
+                bidType.HasFlag(BidType.NoTrumps) ? new[] { 0, 0, 0, 0 } : new[] { 20, 20, 0, 0 },
+                score.AnnouncePoints);
+            Assert.Equal(
+                bidBy == PlayerPosition.South || bidBy == PlayerPosition.North
+                    ? RoundContractOutcome.Successful
+                    : RoundContractOutcome.Unsuccessful,
+                score.ContractOutcome);
 
             var reverseScore = scoreManager.GetScore(
                 new Bid(bidBy.Next(), bidType),
@@ -186,6 +200,9 @@
             Assert.Equal(expectedEastWestTotalInRoundPoints, score.EastWestTotalInRoundPoints);
             Assert.True(score.NoTricksForOneOfTheTeams);
             Assert.Equal(0, score.HangingPoints);
+            Assert.Equal(90, score.EastWestCapotPoints);
+            Assert.Equal(0, score.SouthNorthCapotPoints);
+            Assert.Equal(RoundContractOutcome.Successful, score.ContractOutcome);
 
             var reverseScore = scoreManager.GetScore(
                 new Bid(PlayerPosition.North, bidType),
@@ -253,6 +270,7 @@
             Assert.Equal(expectedTotalInRoundPoints, score.EastWestTotalInRoundPoints);
             Assert.False(score.NoTricksForOneOfTheTeams);
             Assert.Equal(expectedHanging, score.HangingPoints);
+            Assert.Equal(RoundContractOutcome.Hanging, score.ContractOutcome);
 
             var reverseScore = scoreManager.GetScore(
                 new Bid(bidBy.Next(), bidType),
@@ -441,6 +459,7 @@
             Assert.Equal(0, score.SouthNorthPoints);
             Assert.Equal(expectedEastWestPoints, score.EastWestPoints);
             Assert.Equal(0, score.HangingPoints);
+            Assert.Equal(RoundContractOutcome.Unsuccessful, score.ContractOutcome);
         }
 
         // A made suit contract at the x6/y6 boundary: the winner rounds down, the loser rounds
@@ -625,6 +644,8 @@
             Assert.Equal(120, score.EastWestTotalInRoundPoints); // 60 x2
             Assert.Equal(14, score.SouthNorthPoints);
             Assert.Equal(12, score.EastWestPoints);
+            Assert.Equal(140, score.SouthNorthTrickPoints);
+            Assert.Equal(120, score.EastWestTrickPoints);
         }
 
         // The belote participates in the made/inside/level decision: here it lifts the declarers
