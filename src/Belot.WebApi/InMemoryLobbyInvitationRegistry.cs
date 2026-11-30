@@ -147,10 +147,6 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 return Task.FromResult(LobbyInvitationResolution.NotFound);
             }
 
-            var verifiers = this.settings.KeyRing.AcceptedKeyIds.ToDictionary(
-                keyId => keyId,
-                keyId => this.settings.KeyRing.TryComputeCodeVerifier(keyId, code)!,
-                StringComparer.Ordinal);
             StoredInvitation? found = null;
             foreach (var invitation in this.invitations.Values)
             {
@@ -159,18 +155,20 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                     continue;
                 }
 
-                foreach (var pair in invitation.CodeVerifiersByKey)
+                var verifier = this.settings.KeyRing.TryComputeCodeVerifier(invitation.Record.CodeKeyId, code);
+                if (verifier is null)
                 {
-                    if (LobbyInvitationCredentials.VerifiersEqual(verifiers[pair.Key], pair.Value))
-                    {
-                        if (found is not null)
-                        {
-                            return Task.FromResult(LobbyInvitationResolution.NotFound);
-                        }
+                    return Task.FromResult(LobbyInvitationResolution.NotFound);
+                }
 
-                        found = invitation;
-                        break;
+                if (LobbyInvitationCredentials.VerifiersEqual(verifier, invitation.CodeVerifier))
+                {
+                    if (found is not null)
+                    {
+                        return Task.FromResult(LobbyInvitationResolution.NotFound);
                     }
+
+                    found = invitation;
                 }
             }
 
@@ -351,8 +349,6 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         LobbyInvitationCandidate candidate,
         DateTimeOffset now)
     {
-        var candidateVerifiers = candidate.CodeVerifiersByKey
-            .ToDictionary(pair => pair.KeyId, pair => pair.Verifier, StringComparer.Ordinal);
         foreach (var existing in this.invitations.Values)
         {
             if (!this.IsCodeUnavailable(existing.Record, now))
@@ -360,13 +356,17 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 continue;
             }
 
-            foreach (var existingVerifier in existing.CodeVerifiersByKey)
+            var candidateVerifier = this.settings.KeyRing.TryComputeCodeVerifier(
+                existing.Record.CodeKeyId,
+                candidate.Code);
+            if (candidateVerifier is null)
             {
-                if (candidateVerifiers.TryGetValue(existingVerifier.Key, out var candidateVerifier)
-                    && LobbyInvitationCredentials.VerifiersEqual(candidateVerifier, existingVerifier.Value))
-                {
-                    return false;
-                }
+                return false;
+            }
+
+            if (LobbyInvitationCredentials.VerifiersEqual(candidateVerifier, existing.CodeVerifier))
+            {
+                return false;
             }
         }
 
@@ -382,12 +382,9 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 continue;
             }
 
-            foreach (var pair in invitation.CodeVerifiersByKey)
+            if (!this.settings.KeyRing.IsAccepted(invitation.Record.CodeKeyId))
             {
-                if (!this.settings.KeyRing.IsAccepted(pair.Key))
-                {
-                    return false;
-                }
+                return false;
             }
         }
 
@@ -469,14 +466,13 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         {
             this.Record = record;
             this.LinkVerifierId = linkVerifierId;
-            this.CodeVerifiersByKey = candidate.CodeVerifiersByKey
-                .ToDictionary(pair => pair.KeyId, pair => (byte[])pair.Verifier.Clone(), StringComparer.Ordinal);
+            this.CodeVerifier = (byte[])candidate.CodeVerifier.Clone();
         }
 
         public LobbyInvitationRecord Record { get; set; }
 
         public string LinkVerifierId { get; }
 
-        public Dictionary<string, byte[]> CodeVerifiersByKey { get; }
+        public byte[] CodeVerifier { get; }
     }
 }

@@ -1,5 +1,6 @@
 ﻿namespace Belot.WebApi;
 
+using System.Data;
 using System.Security.Cryptography;
 
 using Npgsql;
@@ -423,7 +424,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         NpgsqlTransaction? transaction = null;
         try
         {
-            transaction = await connection.BeginTransactionAsync(cancellationToken);
+            transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
             await using var lockCommand = new NpgsqlCommand(
                 "SELECT pg_advisory_xact_lock(@lock_key);",
                 connection,

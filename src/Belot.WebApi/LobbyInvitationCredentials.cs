@@ -165,9 +165,6 @@ internal sealed class LobbyInvitationCandidate
 
     public required byte[] CodeVerifier { get; init; }
 
-    /// <summary>The code's verifier under every accepted key, for the uniqueness check against reserved codes.</summary>
-    public required (string KeyId, byte[] Verifier)[] CodeVerifiersByKey { get; init; }
-
     public override string ToString() => nameof(LobbyInvitationCandidate);
 }
 
@@ -189,19 +186,8 @@ internal static class LobbyInvitationCredentials
     {
         var linkToken = CreateLinkToken(random);
         var code = CreateCode(random);
-        var verifiers = new (string KeyId, byte[] Verifier)[keyRing.AcceptedKeyIds.Count];
-        byte[]? current = null;
-        for (var i = 0; i < verifiers.Length; i++)
-        {
-            var keyId = keyRing.AcceptedKeyIds[i];
-            var verifier = keyRing.TryComputeCodeVerifier(keyId, code)
-                ?? throw new InvalidOperationException("The key ring is inconsistent.");
-            verifiers[i] = (keyId, verifier);
-            if (keyId == keyRing.CurrentKeyId)
-            {
-                current = verifier;
-            }
-        }
+        var current = keyRing.TryComputeCodeVerifier(keyRing.CurrentKeyId, code)
+            ?? throw new InvalidOperationException("The key ring is inconsistent.");
 
         return new LobbyInvitationCandidate
         {
@@ -209,8 +195,7 @@ internal static class LobbyInvitationCredentials
             Code = code,
             LinkTokenVerifier = ComputeLinkTokenVerifier(linkToken),
             CodeKeyId = keyRing.CurrentKeyId,
-            CodeVerifier = current ?? throw new InvalidOperationException("The key ring is inconsistent."),
-            CodeVerifiersByKey = verifiers,
+            CodeVerifier = current,
         };
     }
 

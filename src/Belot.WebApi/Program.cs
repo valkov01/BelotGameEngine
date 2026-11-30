@@ -160,10 +160,10 @@ if (string.IsNullOrWhiteSpace(postgresConnectionString))
 }
 else
 {
-    builder.Services.AddSingleton(Npgsql.NpgsqlDataSource.Create(postgresConnectionString));
     builder.Services.AddSingleton<IMultiplayerRoomRepository, PostgresMultiplayerRoomRepository>();
 }
 
+builder.Services.AddLobbyInvitationRegistry(builder.Configuration);
 builder.Services.AddSingleton<MultiplayerRoomService>();
 builder.Services.AddSingleton<IRoomMembershipService>(services => services.GetRequiredService<MultiplayerRoomService>());
 builder.Services.AddSingleton<ISeatAssignmentService>(services => services.GetRequiredService<MultiplayerRoomService>());

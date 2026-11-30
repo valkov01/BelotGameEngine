@@ -187,7 +187,7 @@ public sealed class InMemoryLobbyInvitationRegistryTests
         var issued = await fixture.Registry.IssueAsync(fixture.Request(LobbyInvitationMode.Multiplayer, "room"));
         var keyRingField = typeof(LobbyInvitationKeyRing).GetField("keys", BindingFlags.Instance | BindingFlags.NonPublic);
         var configuredKeys = Assert.IsType<Dictionary<string, byte[]>>(keyRingField!.GetValue(fixture.Settings.KeyRing));
-        configuredKeys.Remove("previous");
+        configuredKeys.Remove("primary");
 
         var allocation = await fixture.Registry.IssueAsync(fixture.Request(LobbyInvitationMode.TeamMatch, "match"));
         Assert.Equal(LobbyInvitationIssueStatus.KeyRingIncomplete, allocation.Status);
@@ -197,6 +197,27 @@ public sealed class InMemoryLobbyInvitationRegistryTests
         Assert.Equal(
             LobbyInvitationResolveStatus.Resolved,
             (await fixture.Registry.ResolveByLinkTokenAsync(issued.LinkToken)).Status);
+    }
+
+    [Fact]
+    public async Task StoresOnlyTheIssuingKeyVerifierLikeThePostgresProvider()
+    {
+        var fixture = new RegistryFixture(new[] { 456789 }, includePreviousKey: true);
+        var issued = await fixture.Registry.IssueAsync(fixture.Request(LobbyInvitationMode.Multiplayer, "room"));
+        var invitationsField = typeof(InMemoryLobbyInvitationRegistry).GetField(
+            "invitations",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var invitations = Assert.IsAssignableFrom<System.Collections.IDictionary>(
+            invitationsField!.GetValue(fixture.Registry));
+        var stored = invitations[issued.Invitation!.InvitationId]!;
+        var storedType = stored.GetType();
+        var verifier = Assert.IsType<byte[]>(storedType.GetProperty("CodeVerifier")!.GetValue(stored));
+
+        Assert.Equal("primary", issued.Invitation.CodeKeyId);
+        Assert.Equal(
+            fixture.Settings.KeyRing.TryComputeCodeVerifier("primary", issued.Code!)!,
+            verifier);
+        Assert.Null(storedType.GetProperty("CodeVerifiersByKey"));
     }
 
     [Fact]

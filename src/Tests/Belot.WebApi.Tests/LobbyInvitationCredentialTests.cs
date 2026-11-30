@@ -31,7 +31,7 @@ public sealed class LobbyInvitationCredentialTests
     }
 
     [Fact]
-    public void CandidateContainsExpectedTokenAndCodeVerifiersForEveryAcceptedKey()
+    public void CandidateContainsTokenVerifierAndCurrentKeyCodeVerifier()
     {
         var secondKey = Enumerable.Range(32, LobbyInvitationKeyRing.MinimumKeyBytes)
             .Select(value => (byte)value)
@@ -59,14 +59,7 @@ public sealed class LobbyInvitationCredentialTests
         Assert.Equal(ValidKeyId, candidate.CodeKeyId);
         Assert.Equal(expectedCodeVerifier, candidate.CodeVerifier);
 
-        var verifiers = candidate.CodeVerifiersByKey.ToDictionary(item => item.KeyId, item => item.Verifier);
-        Assert.Equal(2, verifiers.Count);
-        Assert.Equal(expectedCodeVerifier, verifiers[ValidKeyId]);
-        Assert.Equal(
-            HMACSHA256.HashData(
-                secondKey,
-                Encoding.UTF8.GetBytes("belot.lobby-invite.code.v1\0" + candidate.Code)),
-            verifiers["previous"]);
+        Assert.Equal(expectedCodeVerifier, candidate.CodeVerifier);
     }
 
     [Fact]

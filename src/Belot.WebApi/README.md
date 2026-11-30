@@ -163,6 +163,35 @@ silently changing bounds. A cancellation between bot calculation and commit disc
 uncommitted decision; an accepted action and its revision/events remain committed together.
 The `/game/bots/resume` mutation remains authenticated and only reschedules pending automation.
 
+### Lobby invitation storage and HMAC keys
+
+The invitation registry follows the existing Multiplayer persistence selection: without
+`ConnectionStrings:Multiplayer` or `Multiplayer:PostgresConnectionString`, it uses process-local
+memory; when either connection string is configured, it uses the PostgreSQL registry and the same
+`NpgsqlDataSource` as Multiplayer. PostgreSQL deployments must have migration
+[`003_lobby_invitations.sql`](./Migrations/003_lobby_invitations.sql) applied manually to that
+database, after the `anon` and `authenticated` roles exist. The application does not run or apply
+migrations automatically.
+
+Configure `LobbyInvitations:CurrentKeyId` and a matching
+`LobbyInvitations:Keys:<key-id>` entry before resolving the registry. Each key value is base64
+encoding of at least 32 cryptographically random bytes; keep key material only in protected
+configuration or a secret manager, never in source control or logs. For example, the environment
+variable names are `LobbyInvitations__CurrentKeyId` and
+`LobbyInvitations__Keys__<key-id>`. Key IDs are immutable identifiers: never reuse an ID for
+different key material. All instances sharing the registry must have the same current key ID and
+the complete set of accepted keys. Coordinate rotation across instances: distribute the new key
+under a new ID to every instance, switch the current ID in a coordinated rollout, and retain every
+old key until no invitation issued under it is reserved or within its code-reuse quarantine.
+Removing a still-required key makes code resolution fail closed and blocks allocation. Missing
+invitation keys do not prevent the existing API from starting, but requesting the registry without
+valid keys fails closed; no default cryptographic key is supplied.
+
+Orphan cleanup is explicit through the registry and is not run automatically. Only call it after
+verifying that the specified process generation's process-local targets are truly gone; it releases
+only matching-mode invitations tagged with a different owner generation and never guesses that
+another live process is orphaned.
+
 ### Example requests
 
 ```sh

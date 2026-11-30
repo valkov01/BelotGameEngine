@@ -2,6 +2,7 @@
 
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Security.Cryptography;
 
 using Belot.WebApi;
@@ -49,6 +50,25 @@ public sealed class PostgresLobbyInvitationRegistryTests
 
         Assert.All(results, result => Assert.Equal(LobbyInvitationIssueStatus.Issued, result.Status));
         Assert.Equal(count, results.Select(result => result.Code).Distinct(StringComparer.Ordinal).Count());
+    }
+
+    [PostgresInvitationFact]
+    public async Task IndependentRegistriesSerializeCompetingCandidatesForTheSamePin()
+    {
+        await using var context = await TestDatabase.CreateAsync(maxAllocationAttempts: 2);
+        var firstRandom = new DeterministicRandom(new[] { 42, 43 }, initialFillSequence: 100);
+        var secondRandom = new DeterministicRandom(new[] { 42, 44 }, initialFillSequence: 200);
+        var firstRegistry = context.CreateRegistry(firstRandom);
+        var secondRegistry = context.CreateRegistry(secondRandom);
+
+        var results = await Task.WhenAll(
+            firstRegistry.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "room-a")),
+            secondRegistry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "match-a")));
+
+        Assert.All(results, result => Assert.Equal(LobbyInvitationIssueStatus.Issued, result.Status));
+        Assert.Equal(2, results.Select(result => result.Code).Distinct(StringComparer.Ordinal).Count());
+        Assert.Contains("000042", results.Select(result => result.Code));
+        Assert.Contains(2, new[] { firstRandom.CodesRequested, secondRandom.CodesRequested });
     }
 
     [PostgresInvitationFact]
@@ -211,6 +231,28 @@ public sealed class PostgresLobbyInvitationRegistryTests
     }
 
     [PostgresInvitationFact]
+    public async Task HistoricalLinkTokenCollisionIsRejectedEvenAfterTheOriginalIsReleased()
+    {
+        await using var context = await TestDatabase.CreateAsync(maxAllocationAttempts: 1);
+        var firstRegistry = context.CreateRegistry(
+            new DeterministicRandom(new[] { 1 }, repeatLinkToken: true));
+        var first = await firstRegistry.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "old"));
+        Assert.True(await firstRegistry.ReleaseAsync(
+            LobbyInvitationMode.Multiplayer,
+            "old",
+            LobbyInvitationReleaseReason.Cancelled));
+
+        var secondRegistry = context.CreateRegistry(
+            new DeterministicRandom(new[] { 2 }, repeatLinkToken: true));
+        var collision = await secondRegistry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "new"));
+
+        Assert.Equal(LobbyInvitationIssueStatus.Exhausted, collision.Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await secondRegistry.ResolveByLinkTokenAsync(first.LinkToken)).Status);
+    }
+
+    [PostgresInvitationFact]
     public async Task PersistedKeyRotationAndMissingKeyFailClosed()
     {
         await using var context = await TestDatabase.CreateAsync();
@@ -337,6 +379,65 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Equal(
             await memory.ReleaseAsync(request.Mode, request.TargetId, LobbyInvitationReleaseReason.Completed),
             await postgres.ReleaseAsync(request.Mode, request.TargetId, LobbyInvitationReleaseReason.Completed));
+    }
+
+    [PostgresInvitationFact]
+    public async Task ExpirationQuarantineAndMissingKeyBehaviorMatchInMemoryProvider()
+    {
+        await using var context = await TestDatabase.CreateAsync(
+            admissionLifetime: TimeSpan.FromMinutes(1),
+            reservationLifetime: TimeSpan.FromMinutes(2),
+            codeReuseQuarantine: TimeSpan.FromMinutes(3),
+            maxAllocationAttempts: 1);
+        var postgresRandom = new DeterministicRandom(new[] { 42, 42, 42 });
+        var memoryRandom = new DeterministicRandom(new[] { 42, 42, 42 });
+        var postgres = context.CreateRegistry(postgresRandom);
+        var memory = new InMemoryLobbyInvitationRegistry(context.Settings, () => context.Now, memoryRandom);
+        var request = context.Request(LobbyInvitationMode.TeamMatch, "match");
+
+        var postgresIssued = await postgres.IssueAsync(request);
+        var memoryIssued = await memory.IssueAsync(request);
+        Assert.Equal(memoryIssued.Code, postgresIssued.Code);
+
+        context.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(
+            (await memory.ResolveByCodeAsync(memoryIssued.Code)).Status,
+            (await postgres.ResolveByCodeAsync(postgresIssued.Code)).Status);
+        context.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(await memory.ExpireDueAsync(), await postgres.ExpireDueAsync());
+
+        var postgresQuarantined = await postgres.IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "post-expiry"));
+        var memoryQuarantined = await memory.IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "post-expiry"));
+        Assert.Equal(memoryQuarantined.Status, postgresQuarantined.Status);
+        Assert.Equal(LobbyInvitationIssueStatus.Exhausted, postgresQuarantined.Status);
+
+        context.Advance(TimeSpan.FromMinutes(3));
+        var postgresReused = await postgres.IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "post-quarantine"));
+        var memoryReused = await memory.IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "post-quarantine"));
+        Assert.Equal(memoryReused.Status, postgresReused.Status);
+        Assert.Equal(memoryReused.Code, postgresReused.Code);
+
+        var keyMapField = typeof(LobbyInvitationKeyRing).GetField(
+            "keys",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var configuredKeys = Assert.IsType<Dictionary<string, byte[]>>(
+            keyMapField!.GetValue(context.Settings.KeyRing));
+        configuredKeys.Remove("primary");
+
+        var postgresMissingKey = await postgres.IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "missing-key"));
+        var memoryMissingKey = await memory.IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "missing-key"));
+        Assert.Equal(memoryMissingKey.Status, postgresMissingKey.Status);
+        Assert.Equal(LobbyInvitationIssueStatus.KeyRingIncomplete, postgresMissingKey.Status);
+        Assert.Equal(
+            (await memory.ResolveByCodeAsync(memoryReused.Code)).Status,
+            (await postgres.ResolveByCodeAsync(postgresReused.Code)).Status);
+        Assert.Equal(LobbyInvitationResolveStatus.NotFound, (await postgres.ResolveByCodeAsync(postgresReused.Code)).Status);
     }
 
     [PostgresInvitationFact]
@@ -528,13 +629,20 @@ public sealed class PostgresLobbyInvitationRegistryTests
         public ValueTask DisposeAsync() => this.DataSource.DisposeAsync();
     }
 
-    private sealed class DeterministicRandom(IEnumerable<int> codes, int initialFillSequence = 0) : ILobbyInvitationRandom
+    private sealed class DeterministicRandom(
+        IEnumerable<int> codes,
+        int initialFillSequence = 0,
+        bool repeatLinkToken = false) : ILobbyInvitationRandom
     {
         private readonly ConcurrentQueue<int> remainingCodes = new(codes);
         private int fillSequence = initialFillSequence;
+        private int codesRequested;
+
+        public int CodesRequested => Volatile.Read(ref this.codesRequested);
 
         public int NextInt32(int exclusiveMax)
         {
+            Interlocked.Increment(ref this.codesRequested);
             if (!this.remainingCodes.TryDequeue(out var value))
             {
                 throw new InvalidOperationException("The deterministic test random source ran out of values.");
@@ -548,7 +656,10 @@ public sealed class PostgresLobbyInvitationRegistryTests
         {
             var sequence = Interlocked.Increment(ref this.fillSequence);
             buffer.Clear();
-            BinaryPrimitives.WriteInt32LittleEndian(buffer, sequence);
+            if (!repeatLinkToken)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(buffer, sequence);
+            }
         }
     }
 
