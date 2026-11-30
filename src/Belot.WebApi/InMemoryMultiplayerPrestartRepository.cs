@@ -68,6 +68,59 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
         }
     }
 
+    internal PrestartRoomResult CancelCoordinated(string roomId, string userId, Action<PrestartMultiplayerRoom> release)
+    {
+        lock (this.sync)
+        {
+            if (!this.prestartRooms.TryGetValue(roomId, out var room))
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotFound);
+            }
+
+            if (!string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotHost);
+            }
+
+            if (room.Status == MultiplayerRoomStatus.Cancelled)
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.Success, room);
+            }
+
+            if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
+            }
+
+            release(room);
+            room = room with { Status = MultiplayerRoomStatus.Cancelled };
+            this.prestartRooms[roomId] = room;
+            return new PrestartRoomResult(PrestartRoomStatus.Success, room);
+        }
+    }
+
+    internal int ExpireCoordinated(int maximumRooms, Func<DateTimeOffset> utcNow, Action<PrestartMultiplayerRoom, DateTimeOffset> release)
+    {
+        lock (this.sync)
+        {
+            var now = utcNow();
+            var due = this.prestartRooms.Values
+                .Where(room => room.Status == MultiplayerRoomStatus.WaitingForPlayers
+                    && room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime <= now)
+                .OrderBy(room => room.CreatedAt)
+                .ThenBy(room => room.RoomId, StringComparer.Ordinal)
+                .Take(maximumRooms)
+                .ToArray();
+            foreach (var room in due)
+            {
+                release(room, now);
+                this.prestartRooms[room.RoomId] = room with { Status = MultiplayerRoomStatus.Expired };
+            }
+
+            return due.Length;
+        }
+    }
+
     private PrestartMultiplayerRoom CreatePrestartLocked(string hostUserId, int maximumHumanPlayers, DateTimeOffset now)
     {
         var id = CreateRoomId();

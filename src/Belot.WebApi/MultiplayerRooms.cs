@@ -16,6 +16,8 @@ public enum MultiplayerRoomStatus
     WaitingForPlayers,
     Starting,
     Started,
+    Cancelled,
+    Expired,
 }
 
 public sealed record MultiplayerSeat(

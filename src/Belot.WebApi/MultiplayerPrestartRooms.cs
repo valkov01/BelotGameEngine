@@ -51,6 +51,26 @@ internal interface ICoordinatedMultiplayerStart
     Task<PrestartRoomResult> FinishAsync(PrestartStartLease lease, bool success, CancellationToken cancellationToken);
 }
 
+internal interface ICoordinatedMultiplayerClosure
+{
+    Task<PrestartRoomResult> CancelAsync(string roomId, string userId, CancellationToken cancellationToken);
+
+    Task<int> ExpireAsync(int maximumRooms, CancellationToken cancellationToken);
+}
+
+internal static class PrestartClosurePolicy
+{
+    public const int MaximumBatchSize = 1000;
+
+    public static void ValidateBatchSize(int maximumRooms)
+    {
+        if (maximumRooms is < 1 or > MaximumBatchSize)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maximumRooms));
+        }
+    }
+}
+
 internal enum PrestartInvitationStatus
 {
     Success,

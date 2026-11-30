@@ -7,7 +7,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>PostgreSQL-backed invitation registry; all lifecycle writes serialize on one transaction-scoped lock.</summary>
-internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry, ICoordinatedMultiplayerStart
+internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry, ICoordinatedMultiplayerStart, ICoordinatedMultiplayerClosure
 {
     private const long AdvisoryLockKey = 0x4C495652;
 
@@ -297,6 +297,105 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             await session.Transaction.CommitAsync(cancellationToken);
             return new PrestartStartResult(PrestartRoomStatus.Success, begin.Room, lease);
         });
+
+    public Task<PrestartRoomResult> CancelAsync(string roomId, string userId, CancellationToken cancellationToken) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            LobbyInvitationRules.EnsureValidTarget(LobbyInvitationMode.Multiplayer, roomId);
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            await using (var command = new NpgsqlCommand(
+                "SELECT room_id FROM multiplayer_rooms WHERE room_id = @room_id AND room_version = 2 FOR UPDATE;",
+                session.Connection, session.Transaction))
+            {
+                command.Parameters.AddWithValue("room_id", roomId);
+                if (await command.ExecuteScalarAsync(cancellationToken) is null)
+                {
+                    return new PrestartRoomResult(PrestartRoomStatus.NotFound);
+                }
+            }
+
+            var room = await PostgresMultiplayerRoomRepository.ReadPrestartAsync(session.Connection, session.Transaction, roomId, cancellationToken)
+                ?? throw new InvalidOperationException("The prestart room could not be read.");
+            if (!string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotHost);
+            }
+
+            if (room.Status == MultiplayerRoomStatus.Cancelled)
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.Success, room);
+            }
+
+            if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
+            }
+
+            await CloseWaitingRoomAsync(session.Connection, session.Transaction, roomId, this.GetCurrentTime(),
+                MultiplayerRoomStatus.Cancelled, LobbyInvitationReleaseReason.Cancelled, cancellationToken);
+            await session.Transaction.CommitAsync(cancellationToken);
+            return new PrestartRoomResult(PrestartRoomStatus.Success, room with { Status = MultiplayerRoomStatus.Cancelled });
+        });
+
+    public Task<int> ExpireAsync(int maximumRooms, CancellationToken cancellationToken) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            PrestartClosurePolicy.ValidateBatchSize(maximumRooms);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            var candidates = new List<string>();
+            await using (var command = new NpgsqlCommand(
+                """
+                SELECT room_id FROM multiplayer_rooms
+                WHERE room_version = 2 AND status = 'WaitingForPlayers' AND created_at <= @cutoff
+                ORDER BY created_at, room_id LIMIT @maximum FOR UPDATE;
+                """, session.Connection, session.Transaction))
+            {
+                command.Parameters.AddWithValue("cutoff", NpgsqlDbType.TimestampTz, this.GetCurrentTime() - PrestartInvitationPolicy.AdmissionLifetime);
+                command.Parameters.AddWithValue("maximum", maximumRooms);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    candidates.Add(reader.GetString(0));
+                }
+            }
+
+            var count = 0;
+            foreach (var roomId in candidates)
+            {
+                var room = await PostgresMultiplayerRoomRepository.ReadPrestartAsync(session.Connection, session.Transaction, roomId, cancellationToken)
+                    ?? throw new InvalidOperationException("The prestart room could not be read.");
+                var now = this.GetCurrentTime();
+                if (room.Status != MultiplayerRoomStatus.WaitingForPlayers
+                    || now < room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime)
+                {
+                    continue;
+                }
+
+                await CloseWaitingRoomAsync(session.Connection, session.Transaction, roomId, now,
+                    MultiplayerRoomStatus.Expired, LobbyInvitationReleaseReason.Expired, cancellationToken);
+                count++;
+            }
+
+            await session.Transaction.CommitAsync(cancellationToken);
+            return count;
+        });
+
+    private static async Task CloseWaitingRoomAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, string roomId, DateTimeOffset now,
+        MultiplayerRoomStatus status, LobbyInvitationReleaseReason reason, CancellationToken cancellationToken)
+    {
+        await ReleaseTargetAsync(connection, transaction, LobbyInvitationMode.Multiplayer, roomId, now, reason, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE multiplayer_rooms SET status = @status WHERE room_id = @room_id AND room_version = 2 AND status = 'WaitingForPlayers';",
+            connection, transaction);
+        command.Parameters.AddWithValue("status", status.ToString());
+        command.Parameters.AddWithValue("room_id", roomId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new InvalidOperationException("The locked waiting lobby could not be closed.");
+        }
+    }
 
     public Task<PrestartRoomResult> FinishAsync(PrestartStartLease lease, bool success, CancellationToken cancellationToken) =>
         ExecuteWithoutDatabaseDetailsAsync(async () =>

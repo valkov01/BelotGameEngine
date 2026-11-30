@@ -172,7 +172,8 @@ memory; when either connection string is configured, it uses the PostgreSQL regi
 [`003_lobby_invitations.sql`](./Migrations/003_lobby_invitations.sql) applied manually to that
 database, after the `anon` and `authenticated` roles exist. Apply
 [`006_invitation_quarantine.sql`](./Migrations/006_invitation_quarantine.sql) and
-[`007_prestart_start_attempt.sql`](./Migrations/007_prestart_start_attempt.sql) before deploying
+[`007_prestart_start_attempt.sql`](./Migrations/007_prestart_start_attempt.sql) and
+[`008_prestart_terminal_states.sql`](./Migrations/008_prestart_terminal_states.sql) before deploying
 this version as well. The application does not run or apply migrations automatically.
 All registry writers sharing a database must run a version that honors this migration's per-row
 quarantine before coordinated invitations are used; older writers do not enforce it.
@@ -227,8 +228,10 @@ host, admission deadline, reservation, readiness and seats before marking the ro
 an attempt token. Engine initialization occurs outside storage locks. On success a second coordinated
 transition closes admission and marks the room `Started` together; on failure only the owning attempt
 may restore `WaitingForPlayers`. The code stays reserved during gameplay. An interrupted attempt is
-not reopened automatically. Cancellation, abandoned-lobby cleanup and completion release remain
-unimplemented.
+not reopened automatically. Internal host cancellation and bounded explicit expiration cleanup close
+only waiting version-2 lobbies and release their invitations with the 10-minute quarantine starting
+at release. Cleanup has no background worker; starting and started lobbies are never expired by it.
+Active-game cancellation and completion release remain unimplemented.
 
 ### Example requests
 

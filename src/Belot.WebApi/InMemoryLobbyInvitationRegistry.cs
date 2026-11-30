@@ -152,6 +152,40 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<PrestartRoomResult> CancelMultiplayerAsync(
+        InMemoryMultiplayerRoomRepository rooms, string roomId, string userId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LobbyInvitationRules.EnsureValidTarget(LobbyInvitationMode.Multiplayer, roomId);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.CancelCoordinated(
+                roomId, userId, room => this.ReleaseMultiplayer(room.RoomId, this.GetCurrentTime(), LobbyInvitationReleaseReason.Cancelled)));
+        }
+    }
+
+    internal Task<int> ExpireMultiplayerAsync(
+        InMemoryMultiplayerRoomRepository rooms, int maximumRooms, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        PrestartClosurePolicy.ValidateBatchSize(maximumRooms);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.ExpireCoordinated(
+                maximumRooms, this.GetCurrentTime, (room, now) => this.ReleaseMultiplayer(room.RoomId, now, LobbyInvitationReleaseReason.Expired)));
+        }
+    }
+
+    private void ReleaseMultiplayer(string roomId, DateTimeOffset now, LobbyInvitationReleaseReason reason)
+    {
+        var target = new TargetKey(LobbyInvitationMode.Multiplayer, roomId);
+        if (this.activeByTarget.TryGetValue(target, out var id))
+        {
+            this.Release(this.invitations[id], now, reason);
+        }
+    }
+
     internal Task<PrestartRoomResult> FinishMultiplayerStartAsync(
         InMemoryMultiplayerRoomRepository rooms, PrestartStartLease lease, bool success, CancellationToken cancellationToken)
     {

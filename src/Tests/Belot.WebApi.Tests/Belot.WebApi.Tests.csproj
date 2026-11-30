@@ -42,6 +42,7 @@
     <Content Include="..\..\Belot.WebApi\Migrations\005_multiplayer_prestart_bots.sql" Link="Migrations\005_multiplayer_prestart_bots.sql" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\Belot.WebApi\Migrations\006_invitation_quarantine.sql" Link="Migrations\006_invitation_quarantine.sql" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\Belot.WebApi\Migrations\007_prestart_start_attempt.sql" Link="Migrations\007_prestart_start_attempt.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\008_prestart_terminal_states.sql" Link="Migrations\008_prestart_terminal_states.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -78,6 +78,7 @@ public sealed class MultiplayerPrestartRepositoryTests
         await ApplyMigrationAsync(dataSource, "005_multiplayer_prestart_bots.sql");
         await ApplyMigrationAsync(dataSource, "006_invitation_quarantine.sql");
         await ApplyMigrationAsync(dataSource, "007_prestart_start_attempt.sql");
+        await ApplyMigrationAsync(dataSource, "008_prestart_terminal_states.sql");
         var first = new PostgresMultiplayerRoomRepository(dataSource);
         var second = new PostgresMultiplayerRoomRepository(dataSource);
         var migrated = await first.FindAsync(legacyRoom.RoomId, Cancellation);
@@ -96,6 +97,22 @@ public sealed class MultiplayerPrestartRepositoryTests
             MultiplayerRoomRepositoryStatus.Success,
             (await first.CompleteStartAsync(legacyRoom.RoomId, "legacy-host", Cancellation)).Status);
         Assert.Null(await first.FindPrestartAsync(legacyRoom.RoomId, Cancellation));
+        var closureClock = new CoordinatedMultiplayerStartTests.Clock();
+        var closureRegistry = new PostgresLobbyInvitationRegistry(
+            dataSource, CoordinatedMultiplayerStartTests.Settings(), closureClock.Read, new SecureLobbyInvitationRandom());
+        Assert.Equal(PrestartRoomStatus.NotFound, (await closureRegistry.CancelAsync(legacyRoom.RoomId, "legacy-host", Cancellation)).Status);
+        await CoordinatedMultiplayerClosureTests.ExerciseAsync(
+            first,
+            closureRegistry,
+            closureRegistry,
+            closureRegistry,
+            (host, max) => closureRegistry.CreateMultiplayerAsync(host, max),
+            (room, user) => closureRegistry.RotateMultiplayerAsync(room, user),
+            (user, credential) => closureRegistry.RedeemMultiplayerAsync(user, credential, true),
+            closureClock);
+        await ExerciseClosureRollbackAndQuarantineAsync(dataSource, first);
+        await ExerciseExpirationWaitingForStartAsync(dataSource, first);
+        Assert.Equal(MultiplayerRoomStatus.Started, (await first.FindAsync(legacyRoom.RoomId, Cancellation))!.Status);
         await ExercisePrestartAsync(first, second, first);
         var startInvitations = new PostgresLobbyInvitationRegistry(dataSource, InvitationSettings(), () => DateTimeOffset.UtcNow, new SecureLobbyInvitationRandom());
         await ExerciseBotsAndStartAsync(
@@ -574,6 +591,87 @@ public sealed class MultiplayerPrestartRepositoryTests
         Assert.Equal(PrestartInvitationStatus.AllocationFailed, (await registry.CreateMultiplayerAsync("delayed-other", 4)).Status);
         now = now.AddTicks(10);
         Assert.Equal(PrestartInvitationStatus.Success, (await registry.CreateMultiplayerAsync("delayed-other", 4)).Status);
+    }
+
+    private static async Task ExerciseClosureRollbackAndQuarantineAsync(
+        NpgsqlDataSource dataSource, PostgresMultiplayerRoomRepository rooms)
+    {
+        var clock = new CoordinatedMultiplayerStartTests.Clock();
+        var registry = new PostgresLobbyInvitationRegistry(
+            dataSource, CoordinatedMultiplayerClosureTests.Settings(), clock.Read, new CoordinatedMultiplayerClosureTests.FixedCodeRandom());
+        var created = await registry.CreateMultiplayerAsync("rollback-closure-host", 4);
+        var id = created.Room!.RoomId;
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand(
+            """
+            CREATE FUNCTION public.test_reject_closure() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.host_user_id = 'rollback-closure-host' AND NEW.status IN ('Cancelled', 'Expired')
+                THEN RAISE EXCEPTION 'rollback closure test'; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER test_reject_closure
+            AFTER UPDATE ON public.multiplayer_rooms DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION public.test_reject_closure();
+            """,
+            connection))
+        {
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(() => registry.CancelAsync(id, "rollback-closure-host", Cancellation));
+        Assert.Equal(MultiplayerRoomStatus.WaitingForPlayers, (await rooms.FindPrestartAsync(id, Cancellation))!.Status);
+        Assert.Equal(created.Invitation!.Invitation, await registry.FindActiveAsync(LobbyInvitationMode.Multiplayer, id));
+        clock.Advance(TimeSpan.FromHours(24));
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(() => registry.ExpireAsync(1000, Cancellation));
+        Assert.Equal(MultiplayerRoomStatus.WaitingForPlayers, (await rooms.FindPrestartAsync(id, Cancellation))!.Status);
+        Assert.Equal(created.Invitation.Invitation, await registry.FindActiveAsync(LobbyInvitationMode.Multiplayer, id));
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand(
+            "DROP TRIGGER test_reject_closure ON public.multiplayer_rooms; DROP FUNCTION public.test_reject_closure();", connection))
+        {
+            await command.ExecuteNonQueryAsync();
+        }
+
+        Assert.True(await registry.ExpireAsync(1000, Cancellation) >= 1);
+        Assert.Equal(MultiplayerRoomStatus.Expired, (await rooms.FindPrestartAsync(id, Cancellation))!.Status);
+        clock.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromTicks(10));
+        Assert.Equal(PrestartInvitationStatus.AllocationFailed, (await registry.CreateMultiplayerAsync("quarantine-next", 4)).Status);
+        clock.Advance(TimeSpan.FromTicks(10));
+        var reused = await registry.CreateMultiplayerAsync("quarantine-next", 4);
+        Assert.Equal(created.Invitation.Code, reused.Invitation!.Code);
+        Assert.Equal(PrestartRoomStatus.Success, (await registry.CancelAsync(reused.Room!.RoomId, "quarantine-next", Cancellation)).Status);
+        clock.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromTicks(10));
+        Assert.Equal(PrestartInvitationStatus.AllocationFailed, (await registry.CreateMultiplayerAsync("quarantine-last", 4)).Status);
+        clock.Advance(TimeSpan.FromTicks(10));
+        Assert.Equal(created.Invitation.Code, (await registry.CreateMultiplayerAsync("quarantine-last", 4)).Invitation!.Code);
+    }
+
+    private static async Task ExerciseExpirationWaitingForStartAsync(
+        NpgsqlDataSource dataSource, PostgresMultiplayerRoomRepository rooms)
+    {
+        var clock = new CoordinatedMultiplayerStartTests.Clock();
+        clock.Advance(TimeSpan.FromDays(-1000));
+        var registry = new PostgresLobbyInvitationRegistry(
+            dataSource, CoordinatedMultiplayerStartTests.Settings(), clock.Read, new SecureLobbyInvitationRandom());
+        var created = await registry.CreateMultiplayerAsync("locked-expiry-host", 4);
+        clock.Advance(TimeSpan.FromHours(24));
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var command = new NpgsqlCommand(
+            "UPDATE multiplayer_rooms SET status = 'Starting' WHERE room_id = @room;", connection, transaction))
+        {
+            command.Parameters.AddWithValue("room", created.Room!.RoomId);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var cleanup = registry.ExpireAsync(10, Cancellation);
+        await WaitForBlockedQueryAsync(dataSource, "SELECT room_id FROM multiplayer_rooms%");
+        await transaction.CommitAsync();
+        Assert.Equal(0, await cleanup.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(MultiplayerRoomStatus.Starting, (await rooms.FindPrestartAsync(created.Room!.RoomId, Cancellation))!.Status);
+        Assert.NotNull(await registry.FindActiveAsync(LobbyInvitationMode.Multiplayer, created.Room.RoomId));
+        Assert.Equal(PrestartRoomStatus.LobbyClosed, (await registry.CancelAsync(created.Room.RoomId, "locked-expiry-host", Cancellation)).Status);
     }
 
     private static async Task ExerciseStartRollbackAsync(

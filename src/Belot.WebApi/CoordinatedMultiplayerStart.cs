@@ -10,3 +10,14 @@ internal sealed class InMemoryCoordinatedMultiplayerStart(
     public Task<PrestartRoomResult> FinishAsync(PrestartStartLease lease, bool success, CancellationToken cancellationToken) =>
         invitations.FinishMultiplayerStartAsync(rooms, lease, success, cancellationToken);
 }
+
+internal sealed class InMemoryCoordinatedMultiplayerClosure(
+    InMemoryLobbyInvitationRegistry invitations,
+    InMemoryMultiplayerRoomRepository rooms) : ICoordinatedMultiplayerClosure
+{
+    public Task<PrestartRoomResult> CancelAsync(string roomId, string userId, CancellationToken cancellationToken) =>
+        invitations.CancelMultiplayerAsync(rooms, roomId, userId, cancellationToken);
+
+    public Task<int> ExpireAsync(int maximumRooms, CancellationToken cancellationToken) =>
+        invitations.ExpireMultiplayerAsync(rooms, maximumRooms, cancellationToken);
+}

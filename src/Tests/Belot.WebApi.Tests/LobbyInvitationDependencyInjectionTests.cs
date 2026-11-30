@@ -25,6 +25,8 @@ public sealed class LobbyInvitationDependencyInjectionTests
 
         Assert.True(response.IsSuccessStatusCode);
         Assert.NotNull(factory.Services.GetRequiredService<IMultiplayerGameService>());
+        var closure = factory.Services.GetRequiredService<Func<ICoordinatedMultiplayerClosure>>();
+        Assert.Throws<LobbyInvitationConfigurationException>(() => closure());
         Assert.Throws<LobbyInvitationConfigurationException>(
             () => factory.Services.GetRequiredService<ILobbyInvitationRegistry>());
     }
