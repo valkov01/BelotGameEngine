@@ -170,21 +170,10 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             return LobbyInvitationResolution.NotFound;
         }
 
-        var verifier = LobbyInvitationCredentials.ComputeLinkTokenVerifier(linkToken);
         await using var session = await this.OpenLockedSessionAsync(cancellationToken);
-        var now = this.GetCurrentTime();
-        var record = await FindByLinkVerifierAsync(
-            session.Connection,
-            session.Transaction,
-            verifier,
-            now,
-            cancellationToken);
+        var result = await this.ResolveInTransactionAsync(session.Connection, session.Transaction, linkToken, isCode: false, cancellationToken);
         await session.Transaction.CommitAsync(cancellationToken);
-        return record is null
-            ? LobbyInvitationResolution.NotFound
-            : record.IsAdmissionOpen(now)
-                ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, record)
-                : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, record);
+        return result;
     }
 
     public Task<LobbyInvitationResolution> ResolveByCodeAsync(
@@ -203,16 +192,45 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
 
         await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var result = await this.ResolveInTransactionAsync(session.Connection, session.Transaction, code, isCode: true, cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return result;
+    }
+
+    // The caller must hold the invitation advisory lock on this transaction.
+    internal async Task<LobbyInvitationResolution> ResolveInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string? credential,
+        bool isCode,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (isCode ? !LobbyInvitationCredentials.IsWellFormedCode(credential) : !LobbyInvitationCredentials.IsWellFormedLinkToken(credential))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
         var now = this.GetCurrentTime();
+        if (!isCode)
+        {
+            var record = await FindByLinkVerifierAsync(
+                connection, transaction, LobbyInvitationCredentials.ComputeLinkTokenVerifier(credential!), now, cancellationToken);
+            return record is null
+                ? LobbyInvitationResolution.NotFound
+                : record.IsAdmissionOpen(now)
+                    ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, record)
+                    : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, record);
+        }
+
         var relevantRows = await ReadRelevantCodeRowsAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             now,
             this.settings.CodeReuseQuarantine,
             cancellationToken);
         if (!this.HasCompleteKeyRing(relevantRows))
         {
-            await session.Transaction.CommitAsync(cancellationToken);
             return LobbyInvitationResolution.NotFound;
         }
 
@@ -224,7 +242,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 continue;
             }
 
-            var verifier = this.settings.KeyRing.TryComputeCodeVerifier(row.Record.CodeKeyId, code);
+            var verifier = this.settings.KeyRing.TryComputeCodeVerifier(row.Record.CodeKeyId, credential!);
             if (verifier is null || !LobbyInvitationCredentials.VerifiersEqual(verifier, row.CodeVerifier))
             {
                 continue;
@@ -232,20 +250,56 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
             if (found is not null)
             {
-                await session.Transaction.CommitAsync(cancellationToken);
                 return LobbyInvitationResolution.NotFound;
             }
 
             found = row.Record;
         }
 
-        await session.Transaction.CommitAsync(cancellationToken);
         return found is null
             ? LobbyInvitationResolution.NotFound
             : found.IsAdmissionOpen(now)
                 ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, found)
                 : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, found);
     }
+
+    /// <summary>Redeems a credential for a user whose identity has already been authenticated by trusted server code.</summary>
+    internal Task<PrestartRoomResult> RedeemMultiplayerAsync(
+        string userId,
+        string? credential,
+        bool isCode,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            var resolution = await this.ResolveInTransactionAsync(session.Connection, session.Transaction, credential, isCode, cancellationToken);
+            if (resolution.Status != LobbyInvitationResolveStatus.Resolved || resolution.Invitation?.Mode != LobbyInvitationMode.Multiplayer)
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotFound);
+            }
+
+            var room = await PostgresMultiplayerRoomRepository.LockPrestartAsync(
+                session.Connection, session.Transaction, resolution.Invitation.TargetId, cancellationToken);
+            if (room.Status != PrestartRoomStatus.Success)
+            {
+                return room;
+            }
+
+            // The room lock may have waited beyond the admission deadline.
+            var current = await this.ResolveInTransactionAsync(session.Connection, session.Transaction, credential, isCode, cancellationToken);
+            if (current.Status != LobbyInvitationResolveStatus.Resolved
+                || current.Invitation?.InvitationId != resolution.Invitation.InvitationId
+                || current.Invitation.Mode != LobbyInvitationMode.Multiplayer)
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotFound);
+            }
+
+            var result = await PostgresMultiplayerRoomRepository.AdmitInTransactionAsync(
+                session.Connection, session.Transaction, room.Room!, userId, cancellationToken);
+            await session.Transaction.CommitAsync(cancellationToken);
+            return result;
+        });
 
     public Task<LobbyInvitationRecord?> FindActiveAsync(
         LobbyInvitationMode mode,

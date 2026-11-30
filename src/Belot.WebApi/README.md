@@ -207,6 +207,10 @@ ready. Version-1 automatic bot filling is unchanged. Apply migrations manually i
 authorized database; the API does not run them. Game state remains in-memory and is lost on restart.
 An interrupted version-2 start may leave the persisted lobby in `Starting`; do not automatically
 reopen it while another process could still be starting the game.
+PostgreSQL also provides an internal credential-redemption primitive for authenticated server
+callers: it holds the invitation advisory lock before locking the room and commits membership in
+the same transaction. This is not a public endpoint or complete invitation lifecycle integration;
+callers must not use a separately resolved credential as admission authorization.
 
 ### Example requests
 

@@ -127,6 +127,23 @@ internal sealed partial class PostgresMultiplayerRoomRepository
     {
         await using var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken);
+        var locked = await LockPrestartAsync(connection, transaction, roomId, cancellationToken);
+        if (locked.Status != PrestartRoomStatus.Success)
+        {
+            return locked;
+        }
+
+        var result = await ApplyPrestartMutationAsync(connection, transaction, locked.Room!, mutation, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return result;
+    }
+
+    internal static async ValueTask<PrestartRoomResult> LockPrestartAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string roomId,
+        CancellationToken cancellationToken)
+    {
         await using (var command = new NpgsqlCommand(
             "SELECT status FROM multiplayer_rooms WHERE room_id = @room_id AND room_version = 2 FOR UPDATE;",
             connection,
@@ -147,6 +164,26 @@ internal sealed partial class PostgresMultiplayerRoomRepository
 
         var room = await ReadPrestartAsync(connection, transaction, roomId, cancellationToken)
             ?? throw new InvalidOperationException("The prestart room could not be read.");
+        return new PrestartRoomResult(PrestartRoomStatus.Success, room);
+    }
+
+    // The caller must hold the version-2 room row lock on this transaction.
+    internal static ValueTask<PrestartRoomResult> AdmitInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        PrestartMultiplayerRoom room,
+        string userId,
+        CancellationToken cancellationToken) =>
+        ApplyPrestartMutationAsync(connection, transaction, room, current => MultiplayerPrestartRules.Admit(current, userId), cancellationToken);
+
+    private static async ValueTask<PrestartRoomResult> ApplyPrestartMutationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        PrestartMultiplayerRoom room,
+        Func<PrestartMultiplayerRoom, PrestartRoomResult> mutation,
+        CancellationToken cancellationToken)
+    {
+        var roomId = room.RoomId;
         var result = mutation(room);
         if (result.Status == PrestartRoomStatus.Success)
         {
@@ -203,7 +240,6 @@ internal sealed partial class PostgresMultiplayerRoomRepository
             }
         }
 
-        await transaction.CommitAsync(cancellationToken);
         return result;
     }
 

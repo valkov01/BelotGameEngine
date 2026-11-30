@@ -88,6 +88,7 @@ public sealed class MultiplayerPrestartRepositoryTests
         Assert.Null(await first.FindPrestartAsync(legacyRoom.RoomId, Cancellation));
         await ExercisePrestartAsync(first, second, first);
         await ExerciseBotsAndStartAsync(first, second, first);
+        await ExerciseInvitationRedemptionAsync(dataSource, first);
 
         await using var verifyConnection = await dataSource.OpenConnectionAsync();
         await using (var versionChecks = new NpgsqlCommand(
@@ -249,6 +250,163 @@ public sealed class MultiplayerPrestartRepositoryTests
             Task.Run(async () => await otherInstance.AdmitVerifiedAsync(duplicateRoom.RoomId, "same", Cancellation)));
         Assert.Single(duplicate, result => result.Status == PrestartRoomStatus.Success);
         Assert.Single(duplicate, result => result.Status == PrestartRoomStatus.AlreadyMember);
+    }
+
+    private static async Task ExerciseInvitationRedemptionAsync(
+        NpgsqlDataSource dataSource,
+        PostgresMultiplayerRoomRepository rooms)
+    {
+        var settings = LobbyInvitationSettings.Create(new LobbyInvitationOptions
+        {
+            CurrentKeyId = "test",
+            Keys = new Dictionary<string, string> { ["test"] = Convert.ToBase64String(new byte[32]) },
+        });
+        var now = DateTimeOffset.UtcNow;
+        var registry = new PostgresLobbyInvitationRegistry(dataSource, settings, () => now, new SecureLobbyInvitationRandom());
+        var otherRegistry = new PostgresLobbyInvitationRegistry(dataSource, settings, () => now, new SecureLobbyInvitationRandom());
+        var room = await rooms.CreatePrestartAsync("host-invitation", 4, Cancellation);
+        var request = new LobbyInvitationRequest(LobbyInvitationMode.Multiplayer, room.RoomId);
+        var invitation = await registry.IssueAsync(request);
+        Assert.True(invitation.IsIssued);
+
+        Assert.Equal(PrestartRoomStatus.Success, (await registry.RedeemMultiplayerAsync("guest-a", invitation.Code, true)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await otherRegistry.RedeemMultiplayerAsync("guest-b", invitation.LinkToken, false)).Status);
+        Assert.Equal(PrestartRoomStatus.AlreadyMember, (await registry.RedeemMultiplayerAsync("guest-a", invitation.LinkToken, false)).Status);
+        Assert.Equal(3, (await rooms.FindPrestartAsync(room.RoomId, Cancellation))!.Members.Count);
+
+        var rotation = await otherRegistry.RotateAsync(request);
+        Assert.True(rotation.IsIssued);
+        Assert.Equal(PrestartRoomStatus.NotFound, (await registry.RedeemMultiplayerAsync("stale", invitation.Code, true)).Status);
+        Assert.Equal(PrestartRoomStatus.NotFound, (await registry.RedeemMultiplayerAsync("stale", invitation.LinkToken, false)).Status);
+        Assert.Equal(3, (await rooms.FindPrestartAsync(room.RoomId, Cancellation))!.Members.Count);
+
+        var teamRoom = await rooms.CreatePrestartAsync("team-room", 4, Cancellation);
+        var wrongMode = await registry.IssueAsync(new LobbyInvitationRequest(LobbyInvitationMode.TeamMatch, teamRoom.RoomId));
+        Assert.Equal(PrestartRoomStatus.NotFound, (await registry.RedeemMultiplayerAsync("wrong-mode", wrongMode.Code, true)).Status);
+        Assert.Equal(PrestartRoomStatus.NotFound, (await registry.RedeemMultiplayerAsync("wrong-mode", wrongMode.LinkToken, false)).Status);
+        Assert.Single((await rooms.FindPrestartAsync(teamRoom.RoomId, Cancellation))!.Members);
+
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand(
+            """
+            CREATE FUNCTION public.test_reject_redemption() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.user_id = 'rollback-user' THEN RAISE EXCEPTION 'rollback test'; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER test_reject_redemption
+            AFTER INSERT ON public.multiplayer_prestart_members DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION public.test_reject_redemption();
+            """,
+            connection))
+        {
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var error = await Assert.ThrowsAsync<LobbyInvitationStorageException>(() =>
+            registry.RedeemMultiplayerAsync("rollback-user", rotation.Code, true));
+        Assert.Equal("The invitation storage operation failed.", error.Message);
+        Assert.DoesNotContain((await rooms.FindPrestartAsync(room.RoomId, Cancellation))!.Members, member => member.UserId == "rollback-user");
+
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand(
+            "DROP TRIGGER test_reject_redemption ON public.multiplayer_prestart_members; DROP FUNCTION public.test_reject_redemption();",
+            connection))
+        {
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var raceRoom = await rooms.CreatePrestartAsync("race-invitation", 4, Cancellation);
+        var raceRequest = new LobbyInvitationRequest(LobbyInvitationMode.Multiplayer, raceRoom.RoomId);
+        var raceInvitation = await registry.IssueAsync(raceRequest);
+        await using var blocker = await dataSource.OpenConnectionAsync();
+        await using var transaction = await blocker.BeginTransactionAsync();
+        await using (var command = new NpgsqlCommand(
+            "SELECT room_id FROM multiplayer_rooms WHERE room_id = @room FOR UPDATE;", blocker, transaction))
+        {
+            command.Parameters.AddWithValue("room", raceRoom.RoomId);
+            await command.ExecuteScalarAsync();
+        }
+
+        var redeem = registry.RedeemMultiplayerAsync("race-user", raceInvitation.Code, true);
+        await WaitForBlockedQueryAsync(dataSource, "SELECT status FROM multiplayer_rooms%");
+        var rotate = otherRegistry.RotateAsync(raceRequest);
+        await WaitForBlockedQueryAsync(dataSource, "SELECT pg_advisory_xact_lock%");
+        await transaction.CommitAsync();
+        Assert.Equal(PrestartRoomStatus.Success, (await redeem).Status);
+        Assert.True((await rotate).IsIssued);
+        Assert.Equal(PrestartRoomStatus.NotFound, (await registry.RedeemMultiplayerAsync("after-rotation", raceInvitation.Code, true)).Status);
+        Assert.Contains((await rooms.FindPrestartAsync(raceRoom.RoomId, Cancellation))!.Members, member => member.UserId == "race-user");
+
+        Assert.Equal(PrestartRoomStatus.Success, (await registry.RedeemMultiplayerAsync("last-guest", rotation.Code, true)).Status);
+        Assert.Equal(PrestartRoomStatus.RoomFull, (await registry.RedeemMultiplayerAsync("over-capacity", rotation.Code, true)).Status);
+
+        var expiryRoom = await rooms.CreatePrestartAsync("expiry-host", 4, Cancellation);
+        var expiryInvitation = await registry.IssueAsync(new LobbyInvitationRequest(
+            LobbyInvitationMode.Multiplayer,
+            expiryRoom.RoomId,
+            Lifetimes: new LobbyInvitationLifetimes(TimeSpan.FromMinutes(1), null)));
+        await using var expiryBlocker = await dataSource.OpenConnectionAsync();
+        await using var expiryTransaction = await expiryBlocker.BeginTransactionAsync();
+        await using (var command = new NpgsqlCommand(
+            "SELECT room_id FROM multiplayer_rooms WHERE room_id = @room FOR UPDATE;", expiryBlocker, expiryTransaction))
+        {
+            command.Parameters.AddWithValue("room", expiryRoom.RoomId);
+            await command.ExecuteScalarAsync();
+        }
+
+        var expiringRedemption = registry.RedeemMultiplayerAsync("late-user", expiryInvitation.LinkToken, false);
+        await WaitForBlockedQueryAsync(dataSource, "SELECT status FROM multiplayer_rooms%");
+        now = now.AddMinutes(1);
+        await expiryTransaction.CommitAsync();
+        Assert.Equal(PrestartRoomStatus.NotFound, (await expiringRedemption).Status);
+        Assert.Single((await rooms.FindPrestartAsync(expiryRoom.RoomId, Cancellation))!.Members);
+
+        var closedRoom = await rooms.CreatePrestartAsync("closed-host", 4, Cancellation);
+        var closedInvitation = await registry.IssueAsync(new LobbyInvitationRequest(LobbyInvitationMode.Multiplayer, closedRoom.RoomId));
+        await registry.CloseAdmissionAsync(LobbyInvitationMode.Multiplayer, closedRoom.RoomId);
+        Assert.Equal(PrestartRoomStatus.NotFound, (await registry.RedeemMultiplayerAsync("late-user", closedInvitation.Code, true)).Status);
+        Assert.Single((await rooms.FindPrestartAsync(closedRoom.RoomId, Cancellation))!.Members);
+
+        var startingRoom = await rooms.CreatePrestartAsync("starting-host", 4, Cancellation);
+        var startingInvitation = await registry.IssueAsync(new LobbyInvitationRequest(LobbyInvitationMode.Multiplayer, startingRoom.RoomId));
+        await using var startingBlocker = await dataSource.OpenConnectionAsync();
+        await using var startingTransaction = await startingBlocker.BeginTransactionAsync();
+        await using (var command = new NpgsqlCommand(
+            "UPDATE multiplayer_rooms SET status = 'Starting' WHERE room_id = @room;", startingBlocker, startingTransaction))
+        {
+            command.Parameters.AddWithValue("room", startingRoom.RoomId);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var lateRedemption = registry.RedeemMultiplayerAsync("late-user", startingInvitation.Code, true);
+        await WaitForBlockedQueryAsync(dataSource, "SELECT status FROM multiplayer_rooms%");
+        await startingTransaction.CommitAsync();
+        Assert.Equal(PrestartRoomStatus.LobbyClosed, (await lateRedemption).Status);
+        Assert.Single((await rooms.FindPrestartAsync(startingRoom.RoomId, Cancellation))!.Members);
+    }
+
+    private static async Task WaitForBlockedQueryAsync(NpgsqlDataSource dataSource, string queryPattern)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var connection = await dataSource.OpenConnectionAsync(timeout.Token);
+        while (true)
+        {
+            await using var command = new NpgsqlCommand(
+                """
+                SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                    WHERE datname = current_database() AND wait_event_type = 'Lock'
+                    AND query LIKE @query);
+                """,
+                connection);
+            command.Parameters.AddWithValue("query", queryPattern);
+            if ((bool)(await command.ExecuteScalarAsync(timeout.Token))!)
+            {
+                return;
+            }
+
+            await Task.Delay(20, timeout.Token);
+        }
     }
 
     private static async Task ExerciseBotsAndStartAsync(
