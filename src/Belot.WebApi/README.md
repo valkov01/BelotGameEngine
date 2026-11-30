@@ -170,8 +170,11 @@ The invitation registry follows the existing Multiplayer persistence selection: 
 memory; when either connection string is configured, it uses the PostgreSQL registry and the same
 `NpgsqlDataSource` as Multiplayer. PostgreSQL deployments must have migration
 [`003_lobby_invitations.sql`](./Migrations/003_lobby_invitations.sql) applied manually to that
-database, after the `anon` and `authenticated` roles exist. The application does not run or apply
-migrations automatically.
+database, after the `anon` and `authenticated` roles exist. Apply
+[`006_invitation_quarantine.sql`](./Migrations/006_invitation_quarantine.sql) before deploying
+this version as well. The application does not run or apply migrations automatically.
+All registry writers sharing a database must run a version that honors this migration's per-row
+quarantine before coordinated invitations are used; older writers do not enforce it.
 
 Configure `LobbyInvitations:CurrentKeyId` and a matching
 `LobbyInvitations:Keys:<key-id>` entry before resolving the registry. Each key value is base64
@@ -213,6 +216,13 @@ same transaction; the in-memory provider takes the registry lock before the room
 both through membership publication. Both revalidate the credential after waiting for the room.
 This is not a public endpoint or complete invitation lifecycle integration; callers must not use a
 separately resolved credential as admission authorization.
+Internal coordinated creation publishes a version-2 room and its invitation together; host-only
+rotation requires the room to remain waiting. Admission ends 24 hours after room creation, including
+after rotation. The code remains reserved until released, with a 10-minute quarantine after release.
+This per-invitation policy is independent of the standalone registry's configured lifetimes and
+quarantine. PostgreSQL uses one transaction with the invitation advisory lock before the room lock;
+in-memory operations hold the registry lock before the room lock. These primitives do not yet
+integrate invitation closure or release with start, cancellation or completion.
 
 ### Example requests
 

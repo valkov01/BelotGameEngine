@@ -81,13 +81,15 @@ internal readonly record struct LobbyInvitationLifetimes(TimeSpan? Admission, Ti
 /// Asks to issue (or, for rotation, replace) the invitation of one target.
 /// <see cref="Lifetimes"/> <c>null</c> means the configured defaults; a value replaces them as a whole.
 /// <see cref="OwnerGeneration"/> optionally names the process generation that owns a process-local target, so that
-/// invitations of a lost generation can be released in bulk.
+/// invitations of a lost generation can be released in bulk. <see cref="CodeReuseQuarantine"/> overrides the
+/// configured quarantine for this invitation.
 /// </summary>
 internal sealed record LobbyInvitationRequest(
     LobbyInvitationMode Mode,
     string TargetId,
     string? OwnerGeneration = null,
-    LobbyInvitationLifetimes? Lifetimes = null)
+    LobbyInvitationLifetimes? Lifetimes = null,
+    TimeSpan? CodeReuseQuarantine = null)
 {
     private bool PrintMembers(StringBuilder builder)
     {
@@ -308,6 +310,12 @@ internal static class LobbyInvitationRules
         if (request.Lifetimes is { } lifetimes && ValidateLifetimes(lifetimes) is { } error)
         {
             throw new ArgumentException(error, nameof(request));
+        }
+
+        if (request.CodeReuseQuarantine is { } quarantine
+            && (quarantine < TimeSpan.Zero || quarantine > MaximumLifetime || quarantine.Ticks % TimeSpan.TicksPerSecond != 0))
+        {
+            throw new ArgumentException("The code quarantine must be a whole number of seconds within the allowed range.", nameof(request));
         }
     }
 

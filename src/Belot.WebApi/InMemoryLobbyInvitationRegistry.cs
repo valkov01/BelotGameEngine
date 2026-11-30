@@ -28,26 +28,9 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
     {
         cancellationToken.ThrowIfCancellationRequested();
         LobbyInvitationRules.EnsureValidRequest(request);
-        var target = new TargetKey(request.Mode, request.TargetId);
-
         lock (this.gate)
         {
-            var now = this.GetCurrentTime();
-            this.ExpireDue(now);
-            if (this.activeByTarget.TryGetValue(target, out var activeId))
-            {
-                return Task.FromResult(LobbyInvitationIssueResult.Failure(
-                    LobbyInvitationIssueStatus.AlreadyActive,
-                    this.invitations[activeId].Record));
-            }
-
-            if (!this.HasCompleteKeyRing(now))
-            {
-                return Task.FromResult(LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.KeyRingIncomplete));
-            }
-
-            var result = this.TryIssue(request, now);
-            return Task.FromResult(result);
+            return Task.FromResult(this.IssueLocked(request, this.GetCurrentTime()));
         }
     }
 
@@ -57,43 +40,93 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
     {
         cancellationToken.ThrowIfCancellationRequested();
         LobbyInvitationRules.EnsureValidRequest(request);
-        var target = new TargetKey(request.Mode, request.TargetId);
-
         lock (this.gate)
         {
-            var now = this.GetCurrentTime();
-            this.ExpireDue(now);
-            if (!this.activeByTarget.TryGetValue(target, out var activeId))
-            {
-                return Task.FromResult(LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.NotFound));
-            }
+            return Task.FromResult(this.RotateLocked(request, this.GetCurrentTime()));
+        }
+    }
 
-            var existing = this.invitations[activeId];
-            if (!existing.Record.IsAdmissionOpen(now))
-            {
-                return Task.FromResult(LobbyInvitationIssueResult.Failure(
-                    LobbyInvitationIssueStatus.AdmissionClosed,
-                    existing.Record));
-            }
+    private LobbyInvitationIssueResult IssueLocked(LobbyInvitationRequest request, DateTimeOffset now)
+    {
+        this.ExpireDue(now);
+        var target = new TargetKey(request.Mode, request.TargetId);
+        if (this.activeByTarget.TryGetValue(target, out var activeId))
+        {
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AlreadyActive, this.invitations[activeId].Record);
+        }
 
-            if (!this.HasCompleteKeyRing(now))
-            {
-                return Task.FromResult(LobbyInvitationIssueResult.Failure(
-                    LobbyInvitationIssueStatus.KeyRingIncomplete,
-                    existing.Record));
-            }
+        return this.HasCompleteKeyRing(now)
+            ? this.TryIssue(request, now)
+            : LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.KeyRingIncomplete);
+    }
 
-            var result = this.TryIssue(request, now);
-            if (!result.IsIssued)
-            {
-                return Task.FromResult(LobbyInvitationIssueResult.Failure(result.Status, existing.Record));
-            }
+    private LobbyInvitationIssueResult RotateLocked(LobbyInvitationRequest request, DateTimeOffset now, DateTimeOffset? admissionDeadline = null)
+    {
+        this.ExpireDue(now);
+        var target = new TargetKey(request.Mode, request.TargetId);
+        if (!this.activeByTarget.TryGetValue(target, out var activeId))
+        {
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.NotFound);
+        }
 
-            this.Release(existing, now, LobbyInvitationReleaseReason.Rotated);
-            var replacement = this.invitations[result.Invitation!.InvitationId];
-            this.activeByTarget[target] = replacement.Record.InvitationId;
-            this.PruneReleased(now);
-            return Task.FromResult(result);
+        var existing = this.invitations[activeId];
+        if (!existing.Record.IsAdmissionOpen(now))
+        {
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AdmissionClosed, existing.Record);
+        }
+
+        if (!this.HasCompleteKeyRing(now))
+        {
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.KeyRingIncomplete, existing.Record);
+        }
+
+        var result = this.TryIssue(
+            request, now, admissionDeadline, existing.Record.AdmissionExpiresAt, existing.Record.ReservationExpiresAt);
+        if (!result.IsIssued)
+        {
+            return LobbyInvitationIssueResult.Failure(result.Status, existing.Record);
+        }
+
+        now = result.Invitation!.CreatedAt;
+        this.Release(existing, now, LobbyInvitationReleaseReason.Rotated);
+        this.activeByTarget[target] = result.Invitation!.InvitationId;
+        this.PruneReleased(now);
+        return result;
+    }
+
+    internal Task<PrestartInvitationResult> CreateMultiplayerAsync(
+        InMemoryMultiplayerRoomRepository rooms, string hostUserId, int maximumHumanPlayers, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        MultiplayerPrestartRules.ValidateCreate(hostUserId, maximumHumanPlayers);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.CreateWithInvitation(hostUserId, maximumHumanPlayers, this.GetCurrentTime, room =>
+                this.IssueLocked(PrestartInvitationPolicy.Request(room, room.CreatedAt), room.CreatedAt)));
+        }
+    }
+
+    internal Task<PrestartInvitationResult> RotateMultiplayerAsync(
+        InMemoryMultiplayerRoomRepository rooms, string roomId, string userId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        LobbyInvitationRules.EnsureValidTarget(LobbyInvitationMode.Multiplayer, roomId);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.RotateInvitation(roomId, userId, room =>
+            {
+                var now = this.GetCurrentTime();
+                if (now >= room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime)
+                {
+                    return new PrestartInvitationResult(PrestartInvitationStatus.AdmissionClosed);
+                }
+
+                var result = this.RotateLocked(PrestartInvitationPolicy.Request(room, now), now, room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime);
+                return PrestartInvitationPolicy.ResultFor(room, result);
+            }));
         }
     }
 
@@ -352,7 +385,10 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
 
     private LobbyInvitationIssueResult TryIssue(
         LobbyInvitationRequest request,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        DateTimeOffset? admissionDeadline = null,
+        DateTimeOffset? previousAdmissionDeadline = null,
+        DateTimeOffset? previousReservationDeadline = null)
     {
         var lifetimes = request.Lifetimes ?? this.settings.DefaultLifetimes;
         var target = new TargetKey(request.Mode, request.TargetId);
@@ -364,6 +400,19 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 || !this.IsCodeAvailable(candidate, now))
             {
                 continue;
+            }
+
+            if (admissionDeadline is { } deadline)
+            {
+                now = this.GetCurrentTime();
+                if (now >= deadline
+                    || (previousAdmissionDeadline is { } previous && now >= previous)
+                    || (previousReservationDeadline is { } reservation && now >= reservation))
+                {
+                    return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AdmissionClosed);
+                }
+
+                lifetimes = new LobbyInvitationLifetimes(deadline - now, null);
             }
 
             var record = new LobbyInvitationRecord(
@@ -378,7 +427,7 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 null,
                 null,
                 null);
-            var stored = new StoredInvitation(record, candidate, tokenVerifierId);
+            var stored = new StoredInvitation(record, candidate, tokenVerifierId, request.CodeReuseQuarantine);
             this.invitations.Add(record.InvitationId, stored);
             this.activeByTarget[target] = record.InvitationId;
             this.usedLinkVerifiers.Add(tokenVerifierId);
@@ -395,7 +444,7 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
     {
         foreach (var existing in this.invitations.Values)
         {
-            if (!this.IsCodeUnavailable(existing.Record, now))
+            if (!this.IsCodeUnavailable(existing, now))
             {
                 continue;
             }
@@ -421,7 +470,7 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
     {
         foreach (var invitation in this.invitations.Values)
         {
-            if (!this.IsCodeUnavailable(invitation.Record, now))
+            if (!this.IsCodeUnavailable(invitation, now))
             {
                 continue;
             }
@@ -435,16 +484,18 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         return true;
     }
 
-    private bool IsCodeUnavailable(LobbyInvitationRecord record, DateTimeOffset now)
+    private bool IsCodeUnavailable(StoredInvitation invitation, DateTimeOffset now)
     {
+        var record = invitation.Record;
         if (record.IsReserved(now))
         {
             return true;
         }
 
+        var quarantine = invitation.CodeReuseQuarantine ?? this.settings.CodeReuseQuarantine;
         return record.ReleasedAt is { } releasedAt
-            && this.settings.CodeReuseQuarantine > TimeSpan.Zero
-            && LobbyInvitationRules.ExpiresAt(releasedAt, this.settings.CodeReuseQuarantine) is { } quarantineExpiresAt
+            && quarantine > TimeSpan.Zero
+            && LobbyInvitationRules.ExpiresAt(releasedAt, quarantine) is { } quarantineExpiresAt
             && quarantineExpiresAt > now;
     }
 
@@ -487,7 +538,7 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         var expiredHistory = this.invitations.Values
             .Where(invitation =>
                 invitation.Record.ReleasedAt is not null
-                && !this.IsCodeUnavailable(invitation.Record, now))
+                && !this.IsCodeUnavailable(invitation, now))
             .Select(invitation => invitation.Record.InvitationId)
             .ToArray();
         foreach (var invitationId in expiredHistory)
@@ -506,11 +557,13 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         public StoredInvitation(
             LobbyInvitationRecord record,
             LobbyInvitationCandidate candidate,
-            string linkVerifierId)
+            string linkVerifierId,
+            TimeSpan? codeReuseQuarantine)
         {
             this.Record = record;
             this.LinkVerifierId = linkVerifierId;
             this.CodeVerifier = (byte[])candidate.CodeVerifier.Clone();
+            this.CodeReuseQuarantine = codeReuseQuarantine;
         }
 
         public LobbyInvitationRecord Record { get; set; }
@@ -518,5 +571,7 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         public string LinkVerifierId { get; }
 
         public byte[] CodeVerifier { get; }
+
+        public TimeSpan? CodeReuseQuarantine { get; }
     }
 }

@@ -13,10 +13,23 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         CancellationToken cancellationToken)
     {
         MultiplayerPrestartRules.ValidateCreate(hostUserId, maximumHumanPlayers);
-        var id = CreateRoomId();
         var now = DateTimeOffset.UtcNow;
         await using var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var room = await CreatePrestartInTransactionAsync(connection, transaction, hostUserId, maximumHumanPlayers, now, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return room;
+    }
+
+    internal static async Task<PrestartMultiplayerRoom> CreatePrestartInTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string hostUserId,
+        int maximumHumanPlayers,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var id = CreateRoomId();
         await using (var command = new NpgsqlCommand(
             """
             INSERT INTO multiplayer_rooms
@@ -49,7 +62,6 @@ internal sealed partial class PostgresMultiplayerRoomRepository
 
         var room = await ReadPrestartAsync(connection, transaction, id, cancellationToken)
             ?? throw new InvalidOperationException("The newly created prestart room could not be read.");
-        await transaction.CommitAsync(cancellationToken);
         return room;
     }
 

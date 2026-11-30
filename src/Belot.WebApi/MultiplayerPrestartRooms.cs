@@ -36,6 +36,43 @@ internal enum PrestartRoomStatus
 
 internal sealed record PrestartRoomResult(PrestartRoomStatus Status, PrestartMultiplayerRoom? Room = null);
 
+internal enum PrestartInvitationStatus
+{
+    Success,
+    NotFound,
+    NotHost,
+    LobbyClosed,
+    AdmissionClosed,
+    AllocationFailed,
+}
+
+internal sealed record PrestartInvitationResult(
+    PrestartInvitationStatus Status,
+    PrestartMultiplayerRoom? Room = null,
+    LobbyInvitationIssueResult? Invitation = null);
+
+internal static class PrestartInvitationPolicy
+{
+    public static readonly TimeSpan AdmissionLifetime = TimeSpan.FromHours(24);
+    public static readonly TimeSpan CodeReuseQuarantine = TimeSpan.FromMinutes(10);
+
+    public static LobbyInvitationRequest Request(PrestartMultiplayerRoom room, DateTimeOffset now) =>
+        new(
+            LobbyInvitationMode.Multiplayer,
+            room.RoomId,
+            Lifetimes: new LobbyInvitationLifetimes(room.CreatedAt + AdmissionLifetime - now, null),
+            CodeReuseQuarantine: CodeReuseQuarantine);
+
+    public static PrestartInvitationResult ResultFor(PrestartMultiplayerRoom room, LobbyInvitationIssueResult result) =>
+        new(result.Status switch
+        {
+            LobbyInvitationIssueStatus.Issued => PrestartInvitationStatus.Success,
+            LobbyInvitationIssueStatus.NotFound => PrestartInvitationStatus.NotFound,
+            LobbyInvitationIssueStatus.AdmissionClosed => PrestartInvitationStatus.AdmissionClosed,
+            _ => PrestartInvitationStatus.AllocationFailed,
+        }, result.IsIssued ? room : null, result);
+}
+
 /// <summary>Trusted server-only operations. Admission must be authorized before calling AdmitVerifiedAsync.</summary>
 internal interface IMultiplayerPrestartRepository
 {

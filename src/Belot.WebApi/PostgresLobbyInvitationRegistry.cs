@@ -39,42 +39,46 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     {
         LobbyInvitationRules.EnsureValidRequest(request);
         await using var session = await this.OpenLockedSessionAsync(cancellationToken);
-        var now = this.GetCurrentTime();
-        await ExpireDueAsync(session.Connection, session.Transaction, now, cancellationToken);
+        var result = await this.IssueInTransactionAsync(session.Connection, session.Transaction, request, this.GetCurrentTime(), cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return result;
+    }
+
+    private async Task<LobbyInvitationIssueResult> IssueInTransactionAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, LobbyInvitationRequest request, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        await ExpireDueAsync(connection, transaction, now, cancellationToken);
 
         var active = await this.FindActiveAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             request.Mode,
             request.TargetId,
             now,
             cancellationToken);
         if (active is not null)
         {
-            await session.Transaction.CommitAsync(cancellationToken);
             return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AlreadyActive, active);
         }
 
         var codeRows = await ReadRelevantCodeRowsAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             now,
             this.settings.CodeReuseQuarantine,
             cancellationToken);
         if (!this.HasCompleteKeyRing(codeRows))
         {
-            await session.Transaction.CommitAsync(cancellationToken);
             return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.KeyRingIncomplete);
         }
 
         var result = await this.TryIssueAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             request,
             now,
             codeRows,
             cancellationToken);
-        await session.Transaction.CommitAsync(cancellationToken);
         return result;
     }
 
@@ -89,71 +93,164 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     {
         LobbyInvitationRules.EnsureValidRequest(request);
         await using var session = await this.OpenLockedSessionAsync(cancellationToken);
-        var now = this.GetCurrentTime();
-        await ExpireDueAsync(session.Connection, session.Transaction, now, cancellationToken);
+        var result = await this.RotateInTransactionAsync(session.Connection, session.Transaction, request, this.GetCurrentTime(), cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return result;
+    }
+
+    private async Task<LobbyInvitationIssueResult> RotateInTransactionAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, LobbyInvitationRequest request, DateTimeOffset now, CancellationToken cancellationToken,
+        DateTimeOffset? admissionDeadline = null)
+    {
+        await ExpireDueAsync(connection, transaction, now, cancellationToken);
 
         var existing = await this.FindActiveAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             request.Mode,
             request.TargetId,
             now,
             cancellationToken);
         if (existing is null)
         {
-            await session.Transaction.CommitAsync(cancellationToken);
             return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.NotFound);
         }
 
         if (!existing.IsAdmissionOpen(now))
         {
-            await session.Transaction.CommitAsync(cancellationToken);
             return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AdmissionClosed, existing);
         }
 
         var codeRows = await ReadRelevantCodeRowsAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             now,
             this.settings.CodeReuseQuarantine,
             cancellationToken);
         if (!this.HasCompleteKeyRing(codeRows))
         {
-            await session.Transaction.CommitAsync(cancellationToken);
             return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.KeyRingIncomplete, existing);
         }
 
         var candidate = await this.TryCreateCandidateAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             codeRows,
             existing.InvitationId,
             existing.CodeKeyId,
             cancellationToken);
         if (candidate is null)
         {
-            await session.Transaction.CommitAsync(cancellationToken);
             return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.Exhausted, existing);
         }
 
+        if (admissionDeadline is { } deadline)
+        {
+            now = this.GetCurrentTime();
+            if (now >= deadline || !existing.IsAdmissionOpen(now))
+            {
+                return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AdmissionClosed, existing);
+            }
+
+            request = request with { Lifetimes = new LobbyInvitationLifetimes(deadline - now, null) };
+        }
+
         await ReleaseAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             existing.InvitationId,
             now,
             LobbyInvitationReleaseReason.Rotated,
             cancellationToken);
         var issued = await InsertAsync(
-            session.Connection,
-            session.Transaction,
+            connection,
+            transaction,
             request,
             candidate,
             now,
             request.Lifetimes ?? this.settings.DefaultLifetimes,
             cancellationToken);
-        await session.Transaction.CommitAsync(cancellationToken);
+        if (admissionDeadline is { } finalDeadline)
+        {
+            var completedAt = this.GetCurrentTime();
+            if (completedAt >= finalDeadline || !existing.IsAdmissionOpen(completedAt))
+            {
+                return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AdmissionClosed, existing);
+            }
+
+            await using var releaseTime = new NpgsqlCommand(
+                "UPDATE public.lobby_invitations SET released_at = @released_at WHERE invitation_id = @invitation_id;",
+                connection,
+                transaction);
+            releaseTime.Parameters.AddWithValue("released_at", NpgsqlDbType.TimestampTz, completedAt);
+            releaseTime.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, existing.InvitationId);
+            await releaseTime.ExecuteNonQueryAsync(cancellationToken);
+        }
+
         return issued;
     }
+
+    internal Task<PrestartInvitationResult> CreateMultiplayerAsync(
+        string hostUserId, int maximumHumanPlayers, CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            MultiplayerPrestartRules.ValidateCreate(hostUserId, maximumHumanPlayers);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            var now = this.GetCurrentTime();
+            var room = await PostgresMultiplayerRoomRepository.CreatePrestartInTransactionAsync(
+                session.Connection, session.Transaction, hostUserId, maximumHumanPlayers, now, cancellationToken);
+            var issued = await this.IssueInTransactionAsync(
+                session.Connection, session.Transaction, PrestartInvitationPolicy.Request(room, now), now, cancellationToken);
+            if (!issued.IsIssued)
+            {
+                return PrestartInvitationPolicy.ResultFor(room, issued);
+            }
+
+            await session.Transaction.CommitAsync(cancellationToken);
+            return PrestartInvitationPolicy.ResultFor(room, issued);
+        });
+
+    internal Task<PrestartInvitationResult> RotateMultiplayerAsync(
+        string roomId, string userId, CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            LobbyInvitationRules.EnsureValidTarget(LobbyInvitationMode.Multiplayer, roomId);
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            var locked = await PostgresMultiplayerRoomRepository.LockPrestartAsync(session.Connection, session.Transaction, roomId, cancellationToken);
+            if (locked.Status != PrestartRoomStatus.Success)
+            {
+                return new PrestartInvitationResult(locked.Status == PrestartRoomStatus.NotFound
+                    ? PrestartInvitationStatus.NotFound : PrestartInvitationStatus.LobbyClosed);
+            }
+
+            var room = locked.Room!;
+            if (!string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+            {
+                return new PrestartInvitationResult(PrestartInvitationStatus.NotHost);
+            }
+
+            var now = this.GetCurrentTime();
+            if (now >= room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime)
+            {
+                return new PrestartInvitationResult(PrestartInvitationStatus.AdmissionClosed);
+            }
+
+            var issued = await this.RotateInTransactionAsync(
+                session.Connection, session.Transaction, PrestartInvitationPolicy.Request(room, now), now, cancellationToken,
+                room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime);
+            if (issued.IsIssued)
+            {
+                if (this.GetCurrentTime() >= room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime)
+                {
+                    return new PrestartInvitationResult(PrestartInvitationStatus.AdmissionClosed);
+                }
+
+                await session.Transaction.CommitAsync(cancellationToken);
+            }
+
+            return PrestartInvitationPolicy.ResultFor(room, issued);
+        });
 
     public Task<LobbyInvitationResolution> ResolveByLinkTokenAsync(
         string? linkToken,
@@ -615,10 +712,10 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             """
             INSERT INTO public.lobby_invitations
                 (invitation_id, mode, target_id, owner_generation, link_token_verifier, code_verifier,
-                    code_key_id, created_at, admission_expires_at, reservation_expires_at)
+                    code_key_id, created_at, admission_expires_at, reservation_expires_at, code_quarantine_seconds)
             VALUES
                 (@invitation_id, @mode, @target_id, @owner_generation, @link_token_verifier, @code_verifier,
-                    @code_key_id, @created_at, @admission_expires_at, @reservation_expires_at);
+                    @code_key_id, @created_at, @admission_expires_at, @reservation_expires_at, @code_quarantine);
             """,
             connection,
             transaction);
@@ -630,6 +727,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         command.Parameters.AddWithValue("code_verifier", NpgsqlDbType.Bytea, candidate.CodeVerifier);
         command.Parameters.AddWithValue("code_key_id", NpgsqlDbType.Text, record.CodeKeyId);
         command.Parameters.AddWithValue("created_at", NpgsqlDbType.TimestampTz, record.CreatedAt);
+        command.Parameters.AddWithValue("code_quarantine", NpgsqlDbType.Integer,
+            request.CodeReuseQuarantine is { } quarantine ? (object)(int)quarantine.TotalSeconds : DBNull.Value);
         command.Parameters.AddWithValue(
             "admission_expires_at",
             NpgsqlDbType.TimestampTz,
@@ -670,7 +769,9 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 release_reason, code_verifier
             FROM public.lobby_invitations
             WHERE (released_at IS NULL AND (reservation_expires_at IS NULL OR reservation_expires_at > @now))
-                OR (released_at IS NOT NULL AND released_at > @quarantine_cutoff);
+                OR (released_at IS NOT NULL AND
+                    ((code_quarantine_seconds IS NULL AND released_at > @quarantine_cutoff)
+                    OR (code_quarantine_seconds IS NOT NULL AND released_at + code_quarantine_seconds * interval '1 second' > @now)));
             """,
             connection,
             transaction);

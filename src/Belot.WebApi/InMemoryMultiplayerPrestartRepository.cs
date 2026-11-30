@@ -15,19 +15,71 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
         MultiplayerPrestartRules.ValidateCreate(hostUserId, maximumHumanPlayers);
         lock (this.sync)
         {
-            var id = CreateRoomId();
-            var now = DateTimeOffset.UtcNow;
-            var room = new PrestartMultiplayerRoom(
-                id,
-                hostUserId,
-                now,
-                maximumHumanPlayers,
-                Array.AsReadOnly(new[] { new PrestartRoomMember(hostUserId, PlayerPosition.South, now, false) }),
-                new System.Collections.ObjectModel.ReadOnlyDictionary<PlayerPosition, string>(new Dictionary<PlayerPosition, string>()),
-                MultiplayerRoomStatus.WaitingForPlayers);
-            this.prestartRooms.Add(id, room);
+            var room = this.CreatePrestartLocked(hostUserId, maximumHumanPlayers, DateTimeOffset.UtcNow);
             return ValueTask.FromResult(room);
         }
+    }
+
+    internal PrestartInvitationResult CreateWithInvitation(
+        string hostUserId, int maximumHumanPlayers, Func<DateTimeOffset> utcNow, Func<PrestartMultiplayerRoom, LobbyInvitationIssueResult> issue)
+    {
+        lock (this.sync)
+        {
+            var room = this.CreatePrestartLocked(hostUserId, maximumHumanPlayers, utcNow());
+            var published = false;
+            try
+            {
+                var result = issue(room);
+                published = result.IsIssued;
+                return PrestartInvitationPolicy.ResultFor(room, result);
+            }
+            finally
+            {
+                if (!published)
+                {
+                    this.prestartRooms.Remove(room.RoomId);
+                }
+            }
+        }
+    }
+
+    internal PrestartInvitationResult RotateInvitation(
+        string roomId, string userId, Func<PrestartMultiplayerRoom, PrestartInvitationResult> rotate)
+    {
+        lock (this.sync)
+        {
+            if (!this.prestartRooms.TryGetValue(roomId, out var room))
+            {
+                return new PrestartInvitationResult(PrestartInvitationStatus.NotFound);
+            }
+
+            if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+            {
+                return new PrestartInvitationResult(PrestartInvitationStatus.LobbyClosed);
+            }
+
+            if (!string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+            {
+                return new PrestartInvitationResult(PrestartInvitationStatus.NotHost);
+            }
+
+            return rotate(room);
+        }
+    }
+
+    private PrestartMultiplayerRoom CreatePrestartLocked(string hostUserId, int maximumHumanPlayers, DateTimeOffset now)
+    {
+        var id = CreateRoomId();
+        var room = new PrestartMultiplayerRoom(
+            id,
+            hostUserId,
+            now,
+            maximumHumanPlayers,
+            Array.AsReadOnly(new[] { new PrestartRoomMember(hostUserId, PlayerPosition.South, now, false) }),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<PlayerPosition, string>(new Dictionary<PlayerPosition, string>()),
+            MultiplayerRoomStatus.WaitingForPlayers);
+        this.prestartRooms.Add(id, room);
+        return room;
     }
 
     public ValueTask<PrestartMultiplayerRoom?> FindPrestartAsync(string roomId, CancellationToken cancellationToken)

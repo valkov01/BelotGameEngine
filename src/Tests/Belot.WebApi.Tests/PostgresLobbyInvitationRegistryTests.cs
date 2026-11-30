@@ -562,6 +562,14 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 }
                 #pragma warning restore CA2100
 
+                var quarantineMigration = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Migrations", "006_invitation_quarantine.sql"));
+                #pragma warning disable CA2100
+                await using (var migrationCommand = new NpgsqlCommand(quarantineMigration, connection))
+                {
+                    await migrationCommand.ExecuteNonQueryAsync();
+                }
+                #pragma warning restore CA2100
+
                 var settings = LobbyInvitationSettings.Create(new LobbyInvitationOptions
                 {
                     CurrentKeyId = "primary",
