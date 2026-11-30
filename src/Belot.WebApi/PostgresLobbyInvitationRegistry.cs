@@ -1,0 +1,834 @@
+﻿namespace Belot.WebApi;
+
+using System.Security.Cryptography;
+
+using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>PostgreSQL-backed invitation registry; all lifecycle writes serialize on one transaction-scoped lock.</summary>
+internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
+{
+    private const long AdvisoryLockKey = 0x4C495652;
+
+    private readonly NpgsqlDataSource dataSource;
+    private readonly LobbyInvitationSettings settings;
+    private readonly Func<DateTimeOffset> utcNow;
+    private readonly ILobbyInvitationRandom random;
+
+    public PostgresLobbyInvitationRegistry(
+        NpgsqlDataSource dataSource,
+        LobbyInvitationSettings settings,
+        Func<DateTimeOffset> utcNow,
+        ILobbyInvitationRandom random)
+    {
+        this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
+        this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        this.utcNow = utcNow ?? throw new ArgumentNullException(nameof(utcNow));
+        this.random = random ?? throw new ArgumentNullException(nameof(random));
+    }
+
+    public Task<LobbyInvitationIssueResult> IssueAsync(
+        LobbyInvitationRequest request,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.IssueCoreAsync(request, cancellationToken));
+
+    private async Task<LobbyInvitationIssueResult> IssueCoreAsync(
+        LobbyInvitationRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        LobbyInvitationRules.EnsureValidRequest(request);
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var now = this.GetCurrentTime();
+        await ExpireDueAsync(session.Connection, session.Transaction, now, cancellationToken);
+
+        var active = await this.FindActiveAsync(
+            session.Connection,
+            session.Transaction,
+            request.Mode,
+            request.TargetId,
+            now,
+            cancellationToken);
+        if (active is not null)
+        {
+            await session.Transaction.CommitAsync(cancellationToken);
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AlreadyActive, active);
+        }
+
+        var codeRows = await ReadRelevantCodeRowsAsync(
+            session.Connection,
+            session.Transaction,
+            now,
+            this.settings.CodeReuseQuarantine,
+            cancellationToken);
+        if (!this.HasCompleteKeyRing(codeRows))
+        {
+            await session.Transaction.CommitAsync(cancellationToken);
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.KeyRingIncomplete);
+        }
+
+        var result = await this.TryIssueAsync(
+            session.Connection,
+            session.Transaction,
+            request,
+            now,
+            codeRows,
+            cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return result;
+    }
+
+    public Task<LobbyInvitationIssueResult> RotateAsync(
+        LobbyInvitationRequest request,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.RotateCoreAsync(request, cancellationToken));
+
+    private async Task<LobbyInvitationIssueResult> RotateCoreAsync(
+        LobbyInvitationRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        LobbyInvitationRules.EnsureValidRequest(request);
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var now = this.GetCurrentTime();
+        await ExpireDueAsync(session.Connection, session.Transaction, now, cancellationToken);
+
+        var existing = await this.FindActiveAsync(
+            session.Connection,
+            session.Transaction,
+            request.Mode,
+            request.TargetId,
+            now,
+            cancellationToken);
+        if (existing is null)
+        {
+            await session.Transaction.CommitAsync(cancellationToken);
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.NotFound);
+        }
+
+        if (!existing.IsAdmissionOpen(now))
+        {
+            await session.Transaction.CommitAsync(cancellationToken);
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AdmissionClosed, existing);
+        }
+
+        var codeRows = await ReadRelevantCodeRowsAsync(
+            session.Connection,
+            session.Transaction,
+            now,
+            this.settings.CodeReuseQuarantine,
+            cancellationToken);
+        if (!this.HasCompleteKeyRing(codeRows))
+        {
+            await session.Transaction.CommitAsync(cancellationToken);
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.KeyRingIncomplete, existing);
+        }
+
+        var candidate = await this.TryCreateCandidateAsync(
+            session.Connection,
+            session.Transaction,
+            codeRows,
+            existing.InvitationId,
+            existing.CodeKeyId,
+            cancellationToken);
+        if (candidate is null)
+        {
+            await session.Transaction.CommitAsync(cancellationToken);
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.Exhausted, existing);
+        }
+
+        await ReleaseAsync(
+            session.Connection,
+            session.Transaction,
+            existing.InvitationId,
+            now,
+            LobbyInvitationReleaseReason.Rotated,
+            cancellationToken);
+        var issued = await InsertAsync(
+            session.Connection,
+            session.Transaction,
+            request,
+            candidate,
+            now,
+            request.Lifetimes ?? this.settings.DefaultLifetimes,
+            cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return issued;
+    }
+
+    public Task<LobbyInvitationResolution> ResolveByLinkTokenAsync(
+        string? linkToken,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.ResolveByLinkTokenCoreAsync(linkToken, cancellationToken));
+
+    private async Task<LobbyInvitationResolution> ResolveByLinkTokenCoreAsync(
+        string? linkToken,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!LobbyInvitationCredentials.IsWellFormedLinkToken(linkToken))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        var verifier = LobbyInvitationCredentials.ComputeLinkTokenVerifier(linkToken);
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var now = this.GetCurrentTime();
+        var record = await FindByLinkVerifierAsync(
+            session.Connection,
+            session.Transaction,
+            verifier,
+            now,
+            cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return record is null
+            ? LobbyInvitationResolution.NotFound
+            : record.IsAdmissionOpen(now)
+                ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, record)
+                : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, record);
+    }
+
+    public Task<LobbyInvitationResolution> ResolveByCodeAsync(
+        string? code,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.ResolveByCodeCoreAsync(code, cancellationToken));
+
+    private async Task<LobbyInvitationResolution> ResolveByCodeCoreAsync(
+        string? code,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!LobbyInvitationCredentials.IsWellFormedCode(code))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var now = this.GetCurrentTime();
+        var relevantRows = await ReadRelevantCodeRowsAsync(
+            session.Connection,
+            session.Transaction,
+            now,
+            this.settings.CodeReuseQuarantine,
+            cancellationToken);
+        if (!this.HasCompleteKeyRing(relevantRows))
+        {
+            await session.Transaction.CommitAsync(cancellationToken);
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        LobbyInvitationRecord? found = null;
+        foreach (var row in relevantRows)
+        {
+            if (!row.Record.IsReserved(now))
+            {
+                continue;
+            }
+
+            var verifier = this.settings.KeyRing.TryComputeCodeVerifier(row.Record.CodeKeyId, code);
+            if (verifier is null || !LobbyInvitationCredentials.VerifiersEqual(verifier, row.CodeVerifier))
+            {
+                continue;
+            }
+
+            if (found is not null)
+            {
+                await session.Transaction.CommitAsync(cancellationToken);
+                return LobbyInvitationResolution.NotFound;
+            }
+
+            found = row.Record;
+        }
+
+        await session.Transaction.CommitAsync(cancellationToken);
+        return found is null
+            ? LobbyInvitationResolution.NotFound
+            : found.IsAdmissionOpen(now)
+                ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, found)
+                : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, found);
+    }
+
+    public Task<LobbyInvitationRecord?> FindActiveAsync(
+        LobbyInvitationMode mode,
+        string targetId,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.FindActiveCoreAsync(mode, targetId, cancellationToken));
+
+    private async Task<LobbyInvitationRecord?> FindActiveCoreAsync(
+        LobbyInvitationMode mode,
+        string targetId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LobbyInvitationRules.EnsureValidTarget(mode, targetId);
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var record = await this.FindActiveAsync(
+            session.Connection,
+            session.Transaction,
+            mode,
+            targetId,
+            this.GetCurrentTime(),
+            cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return record;
+    }
+
+    public Task<LobbyInvitationRecord?> CloseAdmissionAsync(
+        LobbyInvitationMode mode,
+        string targetId,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.CloseAdmissionCoreAsync(mode, targetId, cancellationToken));
+
+    private async Task<LobbyInvitationRecord?> CloseAdmissionCoreAsync(
+        LobbyInvitationMode mode,
+        string targetId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LobbyInvitationRules.EnsureValidTarget(mode, targetId);
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var now = this.GetCurrentTime();
+        await ExpireDueAsync(session.Connection, session.Transaction, now, cancellationToken);
+
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE public.lobby_invitations
+            SET admission_closed_at = @now
+            WHERE mode = @mode AND target_id = @target_id
+                AND released_at IS NULL
+                AND (reservation_expires_at IS NULL OR reservation_expires_at > @now)
+                AND admission_closed_at IS NULL
+            RETURNING invitation_id, mode, target_id, owner_generation, code_key_id, created_at,
+                admission_expires_at, reservation_expires_at, admission_closed_at, released_at, release_reason;
+            """,
+            session.Connection,
+            session.Transaction);
+        AddTarget(command, mode, targetId);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+        var record = await ReadSingleRecordAsync(command, cancellationToken);
+        if (record is null)
+        {
+            record = await this.FindActiveAsync(
+                session.Connection,
+                session.Transaction,
+                mode,
+                targetId,
+                now,
+                cancellationToken);
+        }
+
+        await session.Transaction.CommitAsync(cancellationToken);
+        return record;
+    }
+
+    public Task<bool> ReleaseAsync(
+        LobbyInvitationMode mode,
+        string targetId,
+        LobbyInvitationReleaseReason reason,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.ReleaseCoreAsync(mode, targetId, reason, cancellationToken));
+
+    private async Task<bool> ReleaseCoreAsync(
+        LobbyInvitationMode mode,
+        string targetId,
+        LobbyInvitationReleaseReason reason,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LobbyInvitationRules.EnsureValidTarget(mode, targetId);
+        if (!LobbyInvitationRules.IsCallerReleaseReason(reason))
+        {
+            throw new ArgumentOutOfRangeException(nameof(reason), "The release reason is not valid for a caller.");
+        }
+
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var now = this.GetCurrentTime();
+        await ExpireDueAsync(session.Connection, session.Transaction, now, cancellationToken);
+        var released = await ReleaseTargetAsync(
+            session.Connection,
+            session.Transaction,
+            mode,
+            targetId,
+            now,
+            reason,
+            cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return released;
+    }
+
+    public Task<int> ExpireDueAsync(CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() => this.ExpireDueCoreAsync(cancellationToken));
+
+    private async Task<int> ExpireDueCoreAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var expired = await ExpireDueAsync(
+            session.Connection,
+            session.Transaction,
+            this.GetCurrentTime(),
+            cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return expired;
+    }
+
+    public Task<int> ReleaseOrphanedAsync(
+        LobbyInvitationMode mode,
+        string keepOwnerGeneration,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(() =>
+            this.ReleaseOrphanedCoreAsync(mode, keepOwnerGeneration, cancellationToken));
+
+    private async Task<int> ReleaseOrphanedCoreAsync(
+        LobbyInvitationMode mode,
+        string keepOwnerGeneration,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+
+        if (!LobbyInvitationRules.IsValidIdentifier(keepOwnerGeneration))
+        {
+            throw new ArgumentException("The invitation owner generation is not valid.", nameof(keepOwnerGeneration));
+        }
+
+        await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+        var now = this.GetCurrentTime();
+        await ExpireDueAsync(session.Connection, session.Transaction, now, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE public.lobby_invitations
+            SET released_at = @now, release_reason = @reason
+            WHERE mode = @mode
+                AND owner_generation IS NOT NULL
+                AND owner_generation <> @keep_owner_generation
+                AND released_at IS NULL
+                AND (reservation_expires_at IS NULL OR reservation_expires_at > @now);
+            """,
+            session.Connection,
+            session.Transaction);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+        command.Parameters.AddWithValue("reason", NpgsqlDbType.Text, LobbyInvitationReleaseReason.Orphaned.ToString());
+        command.Parameters.AddWithValue("mode", NpgsqlDbType.Text, mode.ToString());
+        command.Parameters.AddWithValue("keep_owner_generation", NpgsqlDbType.Text, keepOwnerGeneration);
+        var released = await command.ExecuteNonQueryAsync(cancellationToken);
+        await session.Transaction.CommitAsync(cancellationToken);
+        return released;
+    }
+
+    private async Task<LockedSession> OpenLockedSessionAsync(CancellationToken cancellationToken)
+    {
+        var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
+        NpgsqlTransaction? transaction = null;
+        try
+        {
+            transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using var lockCommand = new NpgsqlCommand(
+                "SELECT pg_advisory_xact_lock(@lock_key);",
+                connection,
+                transaction);
+            lockCommand.Parameters.AddWithValue("lock_key", NpgsqlDbType.Bigint, AdvisoryLockKey);
+            await lockCommand.ExecuteNonQueryAsync(cancellationToken);
+            return new LockedSession(connection, transaction);
+        }
+        catch
+        {
+            if (transaction is not null)
+            {
+                await transaction.DisposeAsync();
+            }
+
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
+    private async Task<LobbyInvitationIssueResult> TryIssueAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        LobbyInvitationRequest request,
+        DateTimeOffset now,
+        IReadOnlyList<CodeRow> codeRows,
+        CancellationToken cancellationToken)
+    {
+        var candidate = await this.TryCreateCandidateAsync(
+            connection,
+            transaction,
+            codeRows,
+            excludedInvitationId: null,
+            excludedCodeKeyId: null,
+            cancellationToken);
+        if (candidate is null)
+        {
+            return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.Exhausted);
+        }
+
+        return await InsertAsync(
+            connection,
+            transaction,
+            request,
+            candidate,
+            now,
+            request.Lifetimes ?? this.settings.DefaultLifetimes,
+            cancellationToken);
+    }
+
+    private async Task<LobbyInvitationCandidate?> TryCreateCandidateAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        IReadOnlyList<CodeRow> codeRows,
+        Guid? excludedInvitationId,
+        string? excludedCodeKeyId,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < this.settings.MaxAllocationAttempts; attempt++)
+        {
+            var candidate = LobbyInvitationCredentials.CreateCandidate(this.settings.KeyRing, this.random);
+            if (await LinkVerifierExistsAsync(
+                connection,
+                transaction,
+                candidate.LinkTokenVerifier,
+                cancellationToken))
+            {
+                continue;
+            }
+
+            if (excludedInvitationId is not null
+                && excludedCodeKeyId is not null
+                && this.settings.KeyRing.TryComputeCodeVerifier(excludedCodeKeyId, candidate.Code) is { } excludedVerifier
+                && codeRows.Any(row =>
+                    row.Record.InvitationId == excludedInvitationId
+                    && LobbyInvitationCredentials.VerifiersEqual(excludedVerifier, row.CodeVerifier)))
+            {
+                continue;
+            }
+
+            var collides = false;
+            foreach (var row in codeRows)
+            {
+                if (row.Record.InvitationId == excludedInvitationId && excludedCodeKeyId is not null)
+                {
+                    continue;
+                }
+
+                // Persistent rows keep only their issuing-key verifier, so compare under that same accepted key.
+                var verifier = this.settings.KeyRing.TryComputeCodeVerifier(row.Record.CodeKeyId, candidate.Code);
+                if (verifier is null)
+                {
+                    return null;
+                }
+
+                if (LobbyInvitationCredentials.VerifiersEqual(verifier, row.CodeVerifier))
+                {
+                    collides = true;
+                    break;
+                }
+            }
+
+            if (!collides)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<LobbyInvitationIssueResult> InsertAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        LobbyInvitationRequest request,
+        LobbyInvitationCandidate candidate,
+        DateTimeOffset now,
+        LobbyInvitationLifetimes lifetimes,
+        CancellationToken cancellationToken)
+    {
+        var record = new LobbyInvitationRecord(
+            Guid.NewGuid(),
+            request.Mode,
+            request.TargetId,
+            request.OwnerGeneration,
+            candidate.CodeKeyId,
+            now,
+            LobbyInvitationRules.ExpiresAt(now, lifetimes.Admission),
+            LobbyInvitationRules.ExpiresAt(now, lifetimes.Reservation),
+            null,
+            null,
+            null);
+        await using var command = new NpgsqlCommand(
+            """
+            INSERT INTO public.lobby_invitations
+                (invitation_id, mode, target_id, owner_generation, link_token_verifier, code_verifier,
+                    code_key_id, created_at, admission_expires_at, reservation_expires_at)
+            VALUES
+                (@invitation_id, @mode, @target_id, @owner_generation, @link_token_verifier, @code_verifier,
+                    @code_key_id, @created_at, @admission_expires_at, @reservation_expires_at);
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, record.InvitationId);
+        command.Parameters.AddWithValue("mode", NpgsqlDbType.Text, record.Mode.ToString());
+        command.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, record.TargetId);
+        command.Parameters.AddWithValue("owner_generation", NpgsqlDbType.Text, (object?)record.OwnerGeneration ?? DBNull.Value);
+        command.Parameters.AddWithValue("link_token_verifier", NpgsqlDbType.Bytea, candidate.LinkTokenVerifier);
+        command.Parameters.AddWithValue("code_verifier", NpgsqlDbType.Bytea, candidate.CodeVerifier);
+        command.Parameters.AddWithValue("code_key_id", NpgsqlDbType.Text, record.CodeKeyId);
+        command.Parameters.AddWithValue("created_at", NpgsqlDbType.TimestampTz, record.CreatedAt);
+        command.Parameters.AddWithValue(
+            "admission_expires_at",
+            NpgsqlDbType.TimestampTz,
+            (object?)record.AdmissionExpiresAt ?? DBNull.Value);
+        command.Parameters.AddWithValue(
+            "reservation_expires_at",
+            NpgsqlDbType.TimestampTz,
+            (object?)record.ReservationExpiresAt ?? DBNull.Value);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        return LobbyInvitationIssueResult.Success(record, candidate.LinkToken, candidate.Code);
+    }
+
+    private static async Task<bool> LinkVerifierExistsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        byte[] verifier,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM public.lobby_invitations WHERE link_token_verifier = @verifier);",
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("verifier", NpgsqlDbType.Bytea, verifier);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    private static async Task<List<CodeRow>> ReadRelevantCodeRowsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        DateTimeOffset now,
+        TimeSpan quarantine,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT invitation_id, mode, target_id, owner_generation, code_key_id, created_at,
+                admission_expires_at, reservation_expires_at, admission_closed_at, released_at,
+                release_reason, code_verifier
+            FROM public.lobby_invitations
+            WHERE (released_at IS NULL AND (reservation_expires_at IS NULL OR reservation_expires_at > @now))
+                OR (released_at IS NOT NULL AND released_at > @quarantine_cutoff);
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+        command.Parameters.AddWithValue(
+            "quarantine_cutoff",
+            NpgsqlDbType.TimestampTz,
+            LobbyInvitationRules.ExpiresAt(now, -quarantine)!.Value);
+        var rows = new List<CodeRow>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rows.Add(new CodeRow(ReadRecord(reader), reader.GetFieldValue<byte[]>(11)));
+        }
+
+        return rows;
+    }
+
+    private bool HasCompleteKeyRing(IEnumerable<CodeRow> codeRows) =>
+        codeRows.All(row => this.settings.KeyRing.IsAccepted(row.Record.CodeKeyId));
+
+    private async Task<LobbyInvitationRecord?> FindActiveAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        LobbyInvitationMode mode,
+        string targetId,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT invitation_id, mode, target_id, owner_generation, code_key_id, created_at,
+                admission_expires_at, reservation_expires_at, admission_closed_at, released_at, release_reason
+            FROM public.lobby_invitations
+            WHERE mode = @mode AND target_id = @target_id
+                AND released_at IS NULL
+                AND (reservation_expires_at IS NULL OR reservation_expires_at > @now)
+            LIMIT 1;
+            """,
+            connection,
+            transaction);
+        AddTarget(command, mode, targetId);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+        return await ReadSingleRecordAsync(command, cancellationToken);
+    }
+
+    private static async Task<LobbyInvitationRecord?> FindByLinkVerifierAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        byte[] verifier,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT invitation_id, mode, target_id, owner_generation, code_key_id, created_at,
+                admission_expires_at, reservation_expires_at, admission_closed_at, released_at, release_reason
+            FROM public.lobby_invitations
+            WHERE link_token_verifier = @verifier
+                AND released_at IS NULL
+                AND (reservation_expires_at IS NULL OR reservation_expires_at > @now)
+            LIMIT 1;
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("verifier", NpgsqlDbType.Bytea, verifier);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+        return await ReadSingleRecordAsync(command, cancellationToken);
+    }
+
+    private static async Task<LobbyInvitationRecord?> ReadSingleRecordAsync(
+        NpgsqlCommand command,
+        CancellationToken cancellationToken)
+    {
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadRecord(reader) : null;
+    }
+
+    private static LobbyInvitationRecord ReadRecord(NpgsqlDataReader reader)
+    {
+        if (!LobbyInvitationRules.TryParseMode(reader.GetString(1), out var mode))
+        {
+            throw new LobbyInvitationStorageException("The invitation store contains an invalid mode.");
+        }
+
+        LobbyInvitationReleaseReason? reason = null;
+        if (!reader.IsDBNull(10))
+        {
+            if (!LobbyInvitationRules.TryParseReason(reader.GetString(10), out var parsedReason))
+            {
+                throw new LobbyInvitationStorageException("The invitation store contains an invalid release reason.");
+            }
+
+            reason = parsedReason;
+        }
+
+        return new LobbyInvitationRecord(
+            reader.GetGuid(0),
+            mode,
+            reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetString(3),
+            reader.GetString(4),
+            reader.GetFieldValue<DateTimeOffset>(5),
+            reader.IsDBNull(6) ? null : reader.GetFieldValue<DateTimeOffset>(6),
+            reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7),
+            reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8),
+            reader.IsDBNull(9) ? null : reader.GetFieldValue<DateTimeOffset>(9),
+            reason);
+    }
+
+    private static async Task<int> ExpireDueAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE public.lobby_invitations
+            SET released_at = reservation_expires_at, release_reason = @reason
+            WHERE released_at IS NULL AND reservation_expires_at IS NOT NULL
+                AND reservation_expires_at <= @now;
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("reason", NpgsqlDbType.Text, LobbyInvitationReleaseReason.Expired.ToString());
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task ReleaseAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid invitationId,
+        DateTimeOffset releasedAt,
+        LobbyInvitationReleaseReason reason,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE public.lobby_invitations
+            SET released_at = @released_at, release_reason = @reason
+            WHERE invitation_id = @invitation_id AND released_at IS NULL;
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("released_at", NpgsqlDbType.TimestampTz, releasedAt);
+        command.Parameters.AddWithValue("reason", NpgsqlDbType.Text, reason.ToString());
+        command.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, invitationId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new LobbyInvitationStorageException("The invitation could not be released atomically.");
+        }
+    }
+
+    private static async Task<bool> ReleaseTargetAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        LobbyInvitationMode mode,
+        string targetId,
+        DateTimeOffset now,
+        LobbyInvitationReleaseReason reason,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE public.lobby_invitations
+            SET released_at = @now, release_reason = @reason
+            WHERE mode = @mode AND target_id = @target_id
+                AND released_at IS NULL
+                AND (reservation_expires_at IS NULL OR reservation_expires_at > @now);
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+        command.Parameters.AddWithValue("reason", NpgsqlDbType.Text, reason.ToString());
+        AddTarget(command, mode, targetId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    private static void AddTarget(NpgsqlCommand command, LobbyInvitationMode mode, string targetId)
+    {
+        command.Parameters.AddWithValue("mode", NpgsqlDbType.Text, mode.ToString());
+        command.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, targetId);
+    }
+
+    private DateTimeOffset GetCurrentTime() =>
+        LobbyInvitationRules.TruncateToMicroseconds(this.utcNow().ToUniversalTime());
+
+    private static async Task<TResult> ExecuteWithoutDatabaseDetailsAsync<TResult>(Func<Task<TResult>> operation)
+    {
+        try
+        {
+            return await operation();
+        }
+        catch (NpgsqlException)
+        {
+            throw new LobbyInvitationStorageException("The invitation storage operation failed.");
+        }
+    }
+
+    private sealed record CodeRow(LobbyInvitationRecord Record, byte[] CodeVerifier);
+
+    private sealed class LockedSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IAsyncDisposable
+    {
+        public NpgsqlConnection Connection { get; } = connection;
+
+        public NpgsqlTransaction Transaction { get; } = transaction;
+
+        public async ValueTask DisposeAsync()
+        {
+            await this.Transaction.DisposeAsync();
+            await this.Connection.DisposeAsync();
+        }
+    }
+}

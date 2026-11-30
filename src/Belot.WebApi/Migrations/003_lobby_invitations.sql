@@ -74,6 +74,6 @@ CREATE INDEX lobby_invitations_released_at
 
 ALTER TABLE public.lobby_invitations ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON TABLE public.lobby_invitations FROM anon, authenticated;
+REVOKE ALL ON TABLE public.lobby_invitations FROM PUBLIC, anon, authenticated;
 
 COMMIT;

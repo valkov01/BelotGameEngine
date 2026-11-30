@@ -1,0 +1,567 @@
+﻿namespace Belot.WebApi.Tests;
+
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+
+using Belot.WebApi;
+
+using Npgsql;
+using NpgsqlTypes;
+
+using Xunit;
+
+[Collection(PostgresLobbyInvitationCollection.Name)]
+public sealed class PostgresLobbyInvitationRegistryTests
+{
+    private static readonly byte[] PrimaryKey = Enumerable.Range(0, LobbyInvitationKeyRing.MinimumKeyBytes)
+        .Select(value => (byte)value)
+        .ToArray();
+
+    private static readonly byte[] NextKey = Enumerable.Range(32, LobbyInvitationKeyRing.MinimumKeyBytes)
+        .Select(value => (byte)value)
+        .ToArray();
+
+    [PostgresInvitationFact]
+    public async Task AdvisoryLockSharesCodesAcrossModesAndIndependentRegistryInstances()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var firstRandom = new DeterministicRandom(new[] { 42 });
+        var first = await context.CreateRegistry(firstRandom).IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "room-a"));
+
+        var collisionRandom = new DeterministicRandom(new[] { 42, 43 }, initialFillSequence: 10);
+        var secondRegistry = context.CreateRegistry(collisionRandom);
+        var second = await secondRegistry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "match-a"));
+
+        Assert.Equal(LobbyInvitationIssueStatus.Issued, first.Status);
+        Assert.Equal(LobbyInvitationIssueStatus.Issued, second.Status);
+        Assert.Equal("000042", first.Code);
+        Assert.Equal("000043", second.Code);
+
+        const int count = 24;
+        var random = new DeterministicRandom(Enumerable.Range(1000, count), initialFillSequence: 100);
+        var registries = Enumerable.Range(0, count)
+            .Select(_ => context.CreateRegistry(random))
+            .ToArray();
+        var results = await Task.WhenAll(registries.Select((registry, index) =>
+            registry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, $"match-{index}"))));
+
+        Assert.All(results, result => Assert.Equal(LobbyInvitationIssueStatus.Issued, result.Status));
+        Assert.Equal(count, results.Select(result => result.Code).Distinct(StringComparer.Ordinal).Count());
+    }
+
+    [PostgresInvitationFact]
+    public async Task CredentialsPersistAcrossRegistryRecreationAndOnlyVerifiersAreStored()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var firstRegistry = context.CreateRegistry(new DeterministicRandom(new[] { 123456 }));
+        var issued = await firstRegistry.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "room"));
+        var recreatedRegistry = context.CreateRegistry(new DeterministicRandom(Array.Empty<int>()));
+
+        Assert.Equal(
+            issued.Invitation,
+            (await recreatedRegistry.ResolveByLinkTokenAsync(issued.LinkToken)).Invitation);
+        Assert.Equal(
+            issued.Invitation,
+            (await recreatedRegistry.ResolveByCodeAsync(issued.Code)).Invitation);
+
+        await using var connection = await context.DataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT code_key_id, octet_length(link_token_verifier), octet_length(code_verifier),
+                row_to_json(invitation)::text
+            FROM public.lobby_invitations AS invitation
+            WHERE invitation_id = @invitation_id;
+            """,
+            connection);
+        command.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, issued.Invitation!.InvitationId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("primary", reader.GetString(0));
+        Assert.Equal(LobbyInvitationCredentials.VerifierLength, reader.GetInt32(1));
+        Assert.Equal(LobbyInvitationCredentials.VerifierLength, reader.GetInt32(2));
+        var persisted = reader.GetString(3);
+        Assert.DoesNotContain(issued.Code!, persisted, StringComparison.Ordinal);
+        Assert.DoesNotContain(issued.LinkToken!, persisted, StringComparison.Ordinal);
+    }
+
+    [PostgresInvitationFact]
+    public async Task AdmissionClosureExpirationReleaseAndCodeQuarantineMatchLifecycleBoundaries()
+    {
+        var now = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
+        await using var context = await TestDatabase.CreateAsync(
+            now,
+            admissionLifetime: TimeSpan.FromMinutes(1),
+            reservationLifetime: TimeSpan.FromMinutes(2),
+            codeReuseQuarantine: TimeSpan.FromMinutes(3),
+            maxAllocationAttempts: 1);
+        var registry = context.CreateRegistry(new DeterministicRandom(new[] { 12, 12, 12, 13 }));
+        var issued = await registry.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "room"));
+
+        context.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(
+            LobbyInvitationResolveStatus.AdmissionClosed,
+            (await registry.ResolveByCodeAsync(issued.Code)).Status);
+        var closed = await registry.CloseAdmissionAsync(LobbyInvitationMode.Multiplayer, "room");
+        Assert.Equal(
+            LobbyInvitationResolveStatus.AdmissionClosed,
+            (await registry.ResolveByLinkTokenAsync(issued.LinkToken)).Status);
+        Assert.True(closed!.IsReserved(context.Now));
+
+        context.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(1, await registry.ExpireDueAsync());
+        Assert.Null(await registry.FindActiveAsync(LobbyInvitationMode.Multiplayer, "room"));
+        var replacement = await registry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "match"));
+        Assert.Equal(LobbyInvitationIssueStatus.Exhausted, replacement.Status);
+
+        context.Advance(TimeSpan.FromMinutes(3));
+        var available = await registry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "match"));
+        Assert.Equal(LobbyInvitationIssueStatus.Issued, available.Status);
+        Assert.Equal(issued.Code, available.Code);
+
+        Assert.True(await registry.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            "match",
+            LobbyInvitationReleaseReason.Completed));
+        var released = await registry.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "other"));
+        Assert.Equal(LobbyInvitationIssueStatus.Issued, released.Status);
+        Assert.Equal("000013", released.Code);
+    }
+
+    [PostgresInvitationFact]
+    public async Task RotationIsAtomicChangesPinAndPreservesOriginalWhenAllocationFails()
+    {
+        await using var context = await TestDatabase.CreateAsync(maxAllocationAttempts: 2);
+        var registry = context.CreateRegistry(new DeterministicRandom(new[] { 10, 10, 11 }));
+        var original = await registry.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "room"));
+        var rotated = await registry.RotateAsync(context.Request(LobbyInvitationMode.Multiplayer, "room"));
+
+        Assert.Equal(LobbyInvitationIssueStatus.Issued, rotated.Status);
+        Assert.NotEqual(original.Code, rotated.Code);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await registry.ResolveByCodeAsync(original.Code)).Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await registry.ResolveByLinkTokenAsync(original.LinkToken)).Status);
+        Assert.Equal(
+            rotated.Invitation,
+            (await registry.ResolveByCodeAsync(rotated.Code)).Invitation);
+
+        var failingContext = context.CreateRegistry(
+            new DeterministicRandom(new[] { 20, 20 }, initialFillSequence: 20),
+            maxAllocationAttempts: 1);
+        var existing = await failingContext.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "match"));
+        var failure = await failingContext.RotateAsync(context.Request(LobbyInvitationMode.TeamMatch, "match"));
+        Assert.Equal(LobbyInvitationIssueStatus.Exhausted, failure.Status);
+        Assert.Equal(existing.Invitation,
+            await failingContext.FindActiveAsync(LobbyInvitationMode.TeamMatch, "match"));
+        Assert.Equal(
+            existing.Invitation,
+            (await failingContext.ResolveByLinkTokenAsync(existing.LinkToken)).Invitation);
+
+        var rollbackRegistry = context.CreateRegistry(
+            new DeterministicRandom(new[] { 30, 31 }, initialFillSequence: 40));
+        var rollbackOriginal = await rollbackRegistry.IssueAsync(
+            context.Request(LobbyInvitationMode.Multiplayer, "rollback"));
+        await using (var connection = await context.DataSource.OpenConnectionAsync())
+        await using (var constraint = new NpgsqlCommand(
+            """
+            ALTER TABLE public.lobby_invitations
+            ADD CONSTRAINT test_reject_rotation
+            CHECK (released_at IS NOT NULL OR target_id <> 'rollback') NOT VALID;
+            """,
+            connection))
+        {
+            await constraint.ExecuteNonQueryAsync();
+        }
+
+        var storageFailure = await Assert.ThrowsAsync<LobbyInvitationStorageException>(() =>
+            rollbackRegistry.RotateAsync(context.Request(LobbyInvitationMode.Multiplayer, "rollback")));
+        Assert.Equal("The invitation storage operation failed.", storageFailure.Message);
+        Assert.Equal(
+            rollbackOriginal.Invitation,
+            await rollbackRegistry.FindActiveAsync(LobbyInvitationMode.Multiplayer, "rollback"));
+        Assert.Equal(
+            rollbackOriginal.Invitation,
+            (await rollbackRegistry.ResolveByLinkTokenAsync(rollbackOriginal.LinkToken)).Invitation);
+    }
+
+    [PostgresInvitationFact]
+    public async Task ReusedPinNeverReactivatesOldTokenAndTokenVerifierUniquenessIsHistorical()
+    {
+        await using var context = await TestDatabase.CreateAsync(maxAllocationAttempts: 1);
+        var registry = context.CreateRegistry(new DeterministicRandom(new[] { 0, 0 }));
+        var original = await registry.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "old"));
+        Assert.True(await registry.ReleaseAsync(
+            LobbyInvitationMode.Multiplayer,
+            "old",
+            LobbyInvitationReleaseReason.Revoked));
+
+        var reused = await registry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "new"));
+        Assert.Equal(original.Code, reused.Code);
+        Assert.NotEqual(original.LinkToken, reused.LinkToken);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await registry.ResolveByLinkTokenAsync(original.LinkToken)).Status);
+        Assert.Equal(
+            reused.Invitation,
+            (await registry.ResolveByCodeAsync(reused.Code)).Invitation);
+    }
+
+    [PostgresInvitationFact]
+    public async Task PersistedKeyRotationAndMissingKeyFailClosed()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var initial = context.CreateRegistry(new DeterministicRandom(new[] { 777 }));
+        var old = await initial.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "old"));
+
+        var rotatedKeySettings = CreateSettings("next", ("primary", PrimaryKey), ("next", NextKey));
+        var afterRotation = context.CreateRegistry(
+            new DeterministicRandom(new[] { 777, 778 }, initialFillSequence: 10),
+            rotatedKeySettings);
+        var newer = await afterRotation.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "new"));
+        Assert.Equal(LobbyInvitationIssueStatus.Issued, newer.Status);
+        Assert.Equal("000778", newer.Code);
+        Assert.Equal(
+            old.Invitation,
+            (await afterRotation.ResolveByCodeAsync(old.Code)).Invitation);
+        Assert.Equal("next", await context.ReadCodeKeyIdAsync(newer.Invitation!.InvitationId));
+
+        var missingOldKey = context.CreateRegistry(
+            new DeterministicRandom(new[] { 779 }, initialFillSequence: 20),
+            CreateSettings("next", ("next", NextKey)));
+        Assert.Equal(
+            LobbyInvitationIssueStatus.KeyRingIncomplete,
+            (await missingOldKey.IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "another"))).Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await missingOldKey.ResolveByCodeAsync(old.Code)).Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.Resolved,
+            (await missingOldKey.ResolveByLinkTokenAsync(old.LinkToken)).Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task ExplicitOrphanCleanupIsScopedAndMigrationDeniesPublicAndSupabaseRoles()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var registry = context.CreateRegistry(new DeterministicRandom(new[] { 1, 2, 3 }));
+        var orphan = await registry.IssueAsync(
+            context.Request(LobbyInvitationMode.TeamMatch, "old", "generation-a"));
+        var current = await registry.IssueAsync(
+            context.Request(LobbyInvitationMode.TeamMatch, "current", "generation-b"));
+        var noGeneration = await registry.IssueAsync(context.Request(LobbyInvitationMode.TeamMatch, "legacy"));
+
+        Assert.Equal(1, await registry.ReleaseOrphanedAsync(LobbyInvitationMode.TeamMatch, "generation-b"));
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await registry.ResolveByLinkTokenAsync(orphan.LinkToken)).Status);
+        Assert.Equal(
+            current.Invitation,
+            await registry.FindActiveAsync(LobbyInvitationMode.TeamMatch, "current"));
+        Assert.Equal(
+            noGeneration.Invitation,
+            await registry.FindActiveAsync(LobbyInvitationMode.TeamMatch, "legacy"));
+
+        await using var connection = await context.DataSource.OpenConnectionAsync();
+        await using (var permissions = new NpgsqlCommand(
+            """
+            SELECT relation.relrowsecurity,
+                EXISTS
+                (
+                    SELECT 1
+                    FROM aclexplode(COALESCE(relation.relacl, acldefault('r', relation.relowner))) AS grant_entry
+                    WHERE grant_entry.grantee = 0
+                ),
+                has_table_privilege('anon', relation.oid, 'SELECT'),
+                has_table_privilege('anon', relation.oid, 'INSERT'),
+                has_table_privilege('authenticated', relation.oid, 'SELECT'),
+                has_table_privilege('authenticated', relation.oid, 'UPDATE')
+            FROM pg_class AS relation
+            WHERE relation.oid = 'public.lobby_invitations'::regclass;
+            """,
+            connection))
+        {
+            await using var reader = await permissions.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.True(reader.GetBoolean(0));
+            Assert.False(reader.GetBoolean(1));
+            Assert.False(reader.GetBoolean(2));
+            Assert.False(reader.GetBoolean(3));
+            Assert.False(reader.GetBoolean(4));
+            Assert.False(reader.GetBoolean(5));
+        }
+
+        await AssertRoleCannotReadAsync(connection, authenticated: false);
+        await AssertRoleCannotReadAsync(connection, authenticated: true);
+    }
+
+    [PostgresInvitationFact]
+    public async Task LifecycleMatchesInMemoryRegistryForDeterministicCredentials()
+    {
+        var now = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
+        await using var context = await TestDatabase.CreateAsync(
+            now,
+            admissionLifetime: TimeSpan.FromMinutes(2),
+            reservationLifetime: TimeSpan.FromMinutes(3),
+            codeReuseQuarantine: TimeSpan.FromMinutes(1));
+        var settings = context.Settings;
+        var postgresRandom = new DeterministicRandom(new[] { 123, 123, 124 });
+        var memoryRandom = new DeterministicRandom(new[] { 123, 123, 124 });
+        var postgres = context.CreateRegistry(postgresRandom);
+        var memory = new InMemoryLobbyInvitationRegistry(settings, () => context.Now, memoryRandom);
+        var request = context.Request(LobbyInvitationMode.TeamMatch, "match", "generation");
+
+        var postgresIssued = await postgres.IssueAsync(request);
+        var memoryIssued = await memory.IssueAsync(request);
+        Assert.Equal(memoryIssued.Status, postgresIssued.Status);
+        Assert.Equal(memoryIssued.LinkToken, postgresIssued.LinkToken);
+        Assert.Equal(memoryIssued.Code, postgresIssued.Code);
+        Assert.Equal(
+            memoryIssued.Invitation,
+            postgresIssued.Invitation! with { InvitationId = memoryIssued.Invitation!.InvitationId });
+
+        context.Advance(TimeSpan.FromMinutes(2));
+        var postgresResolution = await postgres.ResolveByCodeAsync(postgresIssued.Code);
+        var memoryResolution = await memory.ResolveByCodeAsync(memoryIssued.Code);
+        Assert.Equal(memoryResolution.Status, postgresResolution.Status);
+        Assert.Equal(
+            memoryResolution.Invitation,
+            postgresResolution.Invitation! with { InvitationId = memoryResolution.Invitation!.InvitationId });
+
+        var memoryClosed = await memory.CloseAdmissionAsync(request.Mode, request.TargetId);
+        var postgresClosed = await postgres.CloseAdmissionAsync(request.Mode, request.TargetId);
+        Assert.Equal(memoryClosed, postgresClosed! with { InvitationId = memoryClosed!.InvitationId });
+        Assert.Equal(
+            await memory.ReleaseAsync(request.Mode, request.TargetId, LobbyInvitationReleaseReason.Completed),
+            await postgres.ReleaseAsync(request.Mode, request.TargetId, LobbyInvitationReleaseReason.Completed));
+    }
+
+    [PostgresInvitationFact]
+    public async Task DatabaseErrorsAreSanitizedBeforeTheyEscapeTheRegistry()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        await using (var connection = await context.DataSource.OpenConnectionAsync())
+        await using (var drop = new NpgsqlCommand("DROP TABLE public.lobby_invitations;", connection))
+        {
+            await drop.ExecuteNonQueryAsync();
+        }
+
+        var exception = await Assert.ThrowsAsync<LobbyInvitationStorageException>(() =>
+            context.CreateRegistry(new DeterministicRandom(new[] { 654321 })).IssueAsync(
+                context.Request(LobbyInvitationMode.Multiplayer, "private-target")));
+
+        Assert.Equal("The invitation storage operation failed.", exception.Message);
+        Assert.DoesNotContain("private-target", exception.ToString(), StringComparison.Ordinal);
+    }
+
+    private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)
+    {
+        var setRoleSql = authenticated ? "SET ROLE authenticated;" : "SET ROLE anon;";
+        await using (var setRole = new NpgsqlCommand(setRoleSql, connection))
+        {
+            await setRole.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            await using var command = new NpgsqlCommand("SELECT * FROM public.lobby_invitations;", connection);
+            await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteReaderAsync());
+        }
+        finally
+        {
+            await using var resetRole = new NpgsqlCommand("RESET ROLE;", connection);
+            await resetRole.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static LobbyInvitationSettings CreateSettings(
+        string currentKeyId,
+        params (string KeyId, byte[] Key)[] keys) =>
+        LobbyInvitationSettings.Create(new LobbyInvitationOptions
+        {
+            CurrentKeyId = currentKeyId,
+            Keys = keys.ToDictionary(pair => pair.KeyId, pair => Convert.ToBase64String(pair.Key), StringComparer.Ordinal),
+            MaxAllocationAttempts = 16,
+        });
+
+    private sealed class TestDatabase : IAsyncDisposable
+    {
+        private TestDatabase(NpgsqlDataSource dataSource, DateTimeOffset now, LobbyInvitationSettings settings)
+        {
+            this.DataSource = dataSource;
+            this.Now = now;
+            this.Settings = settings;
+        }
+
+        public NpgsqlDataSource DataSource { get; }
+
+        public DateTimeOffset Now { get; private set; }
+
+        public LobbyInvitationSettings Settings { get; }
+
+        public static async Task<TestDatabase> CreateAsync(
+            DateTimeOffset? now = null,
+            TimeSpan? admissionLifetime = null,
+            TimeSpan? reservationLifetime = null,
+            TimeSpan? codeReuseQuarantine = null,
+            int maxAllocationAttempts = 16)
+        {
+            var rawConnectionString = Environment.GetEnvironmentVariable(PostgresInvitationFactAttribute.ConnectionStringEnvironmentVariable);
+            if (string.IsNullOrWhiteSpace(rawConnectionString))
+            {
+                throw new InvalidOperationException("The local invitation test database is not configured.");
+            }
+
+            var builder = new NpgsqlConnectionStringBuilder(rawConnectionString);
+            if (builder.Host is not ("localhost" or "127.0.0.1" or "::1")
+                || string.IsNullOrEmpty(builder.Database)
+                || !builder.Database.StartsWith("belot_test_", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Invitation integration tests require a loopback belot_test_ database.");
+            }
+
+            var dataSource = NpgsqlDataSource.Create(builder.ConnectionString);
+            try
+            {
+                await using var connection = await dataSource.OpenConnectionAsync();
+                await using (var roles = new NpgsqlCommand(
+                    """
+                    DO $roles$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+                            CREATE ROLE anon NOLOGIN;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                            CREATE ROLE authenticated NOLOGIN;
+                        END IF;
+                    END;
+                    $roles$;
+                    """,
+                    connection))
+                {
+                    await roles.ExecuteNonQueryAsync();
+                }
+
+                await using (var drop = new NpgsqlCommand(
+                    "DROP TABLE IF EXISTS public.lobby_invitations CASCADE;",
+                    connection))
+                {
+                    await drop.ExecuteNonQueryAsync();
+                }
+
+                var migrationPath = Path.Combine(AppContext.BaseDirectory, "Migrations", "003_lobby_invitations.sql");
+                var migration = await File.ReadAllTextAsync(migrationPath);
+                #pragma warning disable CA2100 // Executes the repository's migration copied to test output.
+                await using (var migrationCommand = new NpgsqlCommand(migration, connection))
+                {
+                    await migrationCommand.ExecuteNonQueryAsync();
+                }
+                #pragma warning restore CA2100
+
+                var settings = LobbyInvitationSettings.Create(new LobbyInvitationOptions
+                {
+                    CurrentKeyId = "primary",
+                    Keys = new Dictionary<string, string>
+                    {
+                        ["primary"] = Convert.ToBase64String(PrimaryKey),
+                    },
+                    AdmissionLifetime = admissionLifetime,
+                    ReservationLifetime = reservationLifetime,
+                    CodeReuseQuarantine = codeReuseQuarantine ?? TimeSpan.Zero,
+                    MaxAllocationAttempts = maxAllocationAttempts,
+                });
+                return new TestDatabase(dataSource, now ?? DateTimeOffset.UtcNow, settings);
+            }
+            catch
+            {
+                await dataSource.DisposeAsync();
+                throw;
+            }
+        }
+
+        public PostgresLobbyInvitationRegistry CreateRegistry(
+            ILobbyInvitationRandom random,
+            LobbyInvitationSettings? settings = null,
+            int? maxAllocationAttempts = null)
+        {
+            if (settings is null && maxAllocationAttempts is not null)
+            {
+                settings = LobbyInvitationSettings.Create(new LobbyInvitationOptions
+                {
+                    CurrentKeyId = "primary",
+                    Keys = new Dictionary<string, string> { ["primary"] = Convert.ToBase64String(PrimaryKey) },
+                    CodeReuseQuarantine = this.Settings.CodeReuseQuarantine,
+                    AdmissionLifetime = this.Settings.DefaultLifetimes.Admission,
+                    ReservationLifetime = this.Settings.DefaultLifetimes.Reservation,
+                    MaxAllocationAttempts = maxAllocationAttempts.Value,
+                });
+            }
+
+            return new PostgresLobbyInvitationRegistry(
+                this.DataSource,
+                settings ?? this.Settings,
+                () => this.Now,
+                random);
+        }
+
+        public LobbyInvitationRequest Request(
+            LobbyInvitationMode mode,
+            string targetId,
+            string? ownerGeneration = null) =>
+            new(mode, targetId, ownerGeneration);
+
+        public void Advance(TimeSpan duration) => this.Now = this.Now.Add(duration);
+
+        public async Task<string?> ReadCodeKeyIdAsync(Guid invitationId)
+        {
+            await using var connection = await this.DataSource.OpenConnectionAsync();
+            await using var command = new NpgsqlCommand(
+                "SELECT code_key_id FROM public.lobby_invitations WHERE invitation_id = @invitation_id;",
+                connection);
+            command.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, invitationId);
+            return (string?)await command.ExecuteScalarAsync();
+        }
+
+        public ValueTask DisposeAsync() => this.DataSource.DisposeAsync();
+    }
+
+    private sealed class DeterministicRandom(IEnumerable<int> codes, int initialFillSequence = 0) : ILobbyInvitationRandom
+    {
+        private readonly ConcurrentQueue<int> remainingCodes = new(codes);
+        private int fillSequence = initialFillSequence;
+
+        public int NextInt32(int exclusiveMax)
+        {
+            if (!this.remainingCodes.TryDequeue(out var value))
+            {
+                throw new InvalidOperationException("The deterministic test random source ran out of values.");
+            }
+
+            Assert.InRange(value, 0, exclusiveMax - 1);
+            return value;
+        }
+
+        public void Fill(Span<byte> buffer)
+        {
+            var sequence = Interlocked.Increment(ref this.fillSequence);
+            buffer.Clear();
+            BinaryPrimitives.WriteInt32LittleEndian(buffer, sequence);
+        }
+    }
+
+    public sealed class PostgresInvitationFactAttribute : FactAttribute
+    {
+        public const string ConnectionStringEnvironmentVariable = "BELOT_TEST_POSTGRES";
+
+        public PostgresInvitationFactAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ConnectionStringEnvironmentVariable)))
+            {
+                this.Skip = $"Set {ConnectionStringEnvironmentVariable} to a disposable local belot_test_ PostgreSQL database.";
+            }
+        }
+    }
+}

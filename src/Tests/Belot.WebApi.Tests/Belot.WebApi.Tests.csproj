@@ -34,4 +34,8 @@
     <ProjectReference Include="..\..\Belot.WebApi\Belot.WebApi.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="..\..\Belot.WebApi\Migrations\003_lobby_invitations.sql" Link="Migrations\003_lobby_invitations.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
