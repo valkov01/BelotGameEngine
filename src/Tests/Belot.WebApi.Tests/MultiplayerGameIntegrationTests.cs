@@ -424,7 +424,6 @@ public sealed class MultiplayerGameIntegrationTests : IDisposable
             .Select(seat => seat.Seat.ToString())
             .ToHashSet(StringComparer.Ordinal);
         var events = new HashSet<string>(StringComparer.Ordinal);
-        var forcedCardStops = 0;
         var sawAutomaticBotAction = false;
         MultiplayerGameSnapshotDto snapshot = await this.GetSnapshotAsync(gameId, room.Members[PlayerPosition.South]);
 
@@ -436,7 +435,6 @@ public sealed class MultiplayerGameIntegrationTests : IDisposable
             if (snapshot.State.Decision == "PlayCard")
             {
                 Assert.True(snapshot.State.Hand.Count > 1, "A human's last card must be played automatically.");
-                forcedCardStops += snapshot.State.PlayableCards.Count == 1 ? 1 : 0;
             }
 
             var action = this.CreateAction(snapshot, Guid.NewGuid().ToString("N"));
@@ -478,7 +476,6 @@ public sealed class MultiplayerGameIntegrationTests : IDisposable
         Assert.Contains("trick", events);
         Assert.Contains("deal-ended", events);
         Assert.Equal(botSeats.Count > 0, sawAutomaticBotAction);
-        Assert.True(forcedCardStops > 0, "No forced-card human decision was observed.");
         Assert.Equal(snapshot.State.SouthNorthPoints, snapshot.State.PreviousRounds.Sum(round => round.SouthNorthPoints));
         Assert.Equal(snapshot.State.EastWestPoints, snapshot.State.PreviousRounds.Sum(round => round.EastWestPoints));
         Assert.All(
@@ -505,6 +502,87 @@ public sealed class MultiplayerGameIntegrationTests : IDisposable
                     Assert.Equal(nextSeatByPosition[trick.Cards[cardIndex - 1].Seat], trick.Cards[cardIndex].Seat);
                 }
             });
+    }
+
+    [Fact]
+    public async Task SeededHumanSeatsWaitForForcedCardsAndAutomaticallyPlayTheirLastCard()
+    {
+        var room = await this.CreateStartedRoomAsync(
+            PlayerPosition.East,
+            PlayerPosition.North,
+            PlayerPosition.West);
+        var gameId = room.Room.RoomId;
+        var store = this.factory.Services.GetRequiredService<MultiplayerGameStore>();
+        var existing = Assert.IsType<ActiveMultiplayerGame>(store.Find(gameId));
+        Assert.Equal(
+            PlayerPosition.South | PlayerPosition.East | PlayerPosition.North | PlayerPosition.West,
+            existing.Match.HumanSeats);
+        var match = new BelotMatch(new BelotMatchOptions
+        {
+            FirstToPlay = PlayerPosition.South,
+            Random = new Random(1),
+            HumanSeats = existing.Match.HumanSeats,
+        });
+        match.Start();
+        var seeded = new ActiveMultiplayerGame(gameId, existing.Room, match, existing.Bots, existing.Players);
+        Assert.True(store.Remove(gameId, existing));
+        Assert.True(store.TryAdd(seeded));
+
+        var manualCards = room.Members.Keys.ToDictionary(seat => seat, _ => 0);
+        var automaticCards = room.Members.Keys.ToDictionary(seat => seat, _ => 0);
+        var forcedStops = 0;
+        var snapshot = await this.GetSnapshotAsync(gameId, room.Members[PlayerPosition.South]);
+        for (var index = 0; index < 1600 && !snapshot.State.IsFinished; index++)
+        {
+            var seat = Enum.Parse<PlayerPosition>(snapshot.State.ToMove);
+            var userId = room.Members[seat];
+            snapshot = await this.GetSnapshotAsync(gameId, userId);
+            if (snapshot.State.Decision == "PlayCard")
+            {
+                Assert.True(snapshot.State.Hand.Count > 1);
+                manualCards[seat]++;
+                if (snapshot.State.PlayableCards.Count == 1)
+                {
+                    forcedStops++;
+                    var unchanged = await this.GetSnapshotAsync(gameId, userId);
+                    Assert.Equal(snapshot.Revision, unchanged.Revision);
+                    Assert.Equal(snapshot.State.Hand, unchanged.State.Hand);
+                    Assert.Equal(snapshot.State.PlayableCards, unchanged.State.PlayableCards);
+                }
+            }
+
+            var action = this.CreateAction(snapshot, Guid.NewGuid().ToString("N"));
+            if (snapshot.State.Decision == "Bid")
+            {
+                action = action with { Bid = snapshot.State.Contract.Type == "Pass" ? "Clubs" : "Pass" };
+            }
+
+            using var response = await this.SendActionAsync(gameId, userId, action);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var accepted = (await response.Content.ReadFromJsonAsync<MultiplayerGameActionResponse>(ApiJsonOptions))!;
+            if (snapshot.State.Decision == "PlayCard")
+            {
+                Assert.Contains(accepted.Events, gameEvent =>
+                    gameEvent.Type == "card"
+                    && gameEvent.Seat == seat.ToString()
+                    && gameEvent.Automatic != true);
+            }
+
+            foreach (var gameEvent in accepted.Events.Where(gameEvent =>
+                gameEvent.Type == "card" && gameEvent.Automatic == true))
+            {
+                automaticCards[Enum.Parse<PlayerPosition>(gameEvent.Seat!)]++;
+            }
+
+            snapshot = new MultiplayerGameSnapshotDto(gameId, accepted.Revision, accepted.YourSeat, accepted.State);
+        }
+
+        Assert.True(snapshot.State.IsFinished);
+        Assert.True(forcedStops > 0, "The seeded match must include a forced-card decision.");
+        var deals = snapshot.State.PreviousRounds.Count;
+        Assert.True(deals > 0);
+        Assert.All(manualCards.Values, count => Assert.Equal(deals * 7, count));
+        Assert.All(automaticCards.Values, count => Assert.Equal(deals, count));
     }
 
     [Fact]
