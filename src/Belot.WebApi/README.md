@@ -192,6 +192,17 @@ verifying that the specified process generation's process-local targets are trul
 only matching-mode invitations tagged with a different owner generation and never guesses that
 another live process is orphaned.
 
+### Classic Multiplayer prestart membership foundation
+
+Migration [`004_multiplayer_prestart_members.sql`](./Migrations/004_multiplayer_prestart_members.sql)
+adds version-2 prestart rooms and independent members with optional seats. Existing rooms remain
+version 1 and continue using their existing membership, invitation and start behavior. Version-2
+admission and seat changes are internal repository operations only: callers must validate identity
+and invitation authorization before admission. No public admission endpoint, invitation redemption,
+or version-2 game-start integration is provided yet. Bot assignment for all four seats, including
+South, remains a separate decision; no bot profiles or legacy invitation credentials are fabricated.
+Apply the migrations manually in order only to an authorized database; the API does not run them.
+
 ### Example requests
 
 ```sh

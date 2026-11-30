@@ -202,7 +202,7 @@ public interface ISeatAssignmentService
 
 }
 
-internal sealed class InMemoryMultiplayerRoomRepository : IMultiplayerRoomRepository
+internal sealed partial class InMemoryMultiplayerRoomRepository : IMultiplayerRoomRepository, IMultiplayerPrestartRepository
 {
     internal static readonly PlayerPosition[] SeatsInEngineOrder =
     {

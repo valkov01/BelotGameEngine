@@ -35,7 +35,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\..\Belot.WebApi\Migrations\001_multiplayer_lobbies.sql" Link="Migrations\001_multiplayer_lobbies.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\002_multiplayer_starting.sql" Link="Migrations\002_multiplayer_starting.sql" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\Belot.WebApi\Migrations\003_lobby_invitations.sql" Link="Migrations\003_lobby_invitations.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\004_multiplayer_prestart_members.sql" Link="Migrations\004_multiplayer_prestart_members.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -8,7 +8,7 @@ using Belot.Engine.Players;
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed class PostgresMultiplayerRoomRepository : IMultiplayerRoomRepository
+internal sealed partial class PostgresMultiplayerRoomRepository : IMultiplayerRoomRepository, IMultiplayerPrestartRepository
 {
     private readonly NpgsqlDataSource dataSource;
 
@@ -342,7 +342,7 @@ internal sealed class PostgresMultiplayerRoomRepository : IMultiplayerRoomReposi
         await using var command = new NpgsqlCommand(
             """
             SELECT host_user_id, status, maximum_human_players, invitation_code_hash
-            FROM multiplayer_rooms WHERE room_id = @room_id FOR UPDATE;
+            FROM multiplayer_rooms WHERE room_id = @room_id AND invitation_code_hash IS NOT NULL FOR UPDATE;
             """,
             connection,
             transaction);

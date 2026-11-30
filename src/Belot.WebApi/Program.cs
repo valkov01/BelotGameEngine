@@ -156,11 +156,15 @@ builder.Services.AddSingleton<IMultiplayerRealtimePublisher>(
     services => services.GetRequiredService<MultiplayerRealtimePublisher>());
 if (string.IsNullOrWhiteSpace(postgresConnectionString))
 {
-    builder.Services.AddSingleton<IMultiplayerRoomRepository, InMemoryMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<InMemoryMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<IMultiplayerRoomRepository>(services => services.GetRequiredService<InMemoryMultiplayerRoomRepository>());
+    builder.Services.AddSingleton<IMultiplayerPrestartRepository>(services => services.GetRequiredService<InMemoryMultiplayerRoomRepository>());
 }
 else
 {
-    builder.Services.AddSingleton<IMultiplayerRoomRepository, PostgresMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<PostgresMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<IMultiplayerRoomRepository>(services => services.GetRequiredService<PostgresMultiplayerRoomRepository>());
+    builder.Services.AddSingleton<IMultiplayerPrestartRepository>(services => services.GetRequiredService<PostgresMultiplayerRoomRepository>());
 }
 
 builder.Services.AddLobbyInvitationRegistry(builder.Configuration);
