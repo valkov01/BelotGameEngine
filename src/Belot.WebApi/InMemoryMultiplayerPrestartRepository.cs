@@ -22,7 +22,9 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
                 hostUserId,
                 now,
                 maximumHumanPlayers,
-                Array.AsReadOnly(new[] { new PrestartRoomMember(hostUserId, PlayerPosition.South, now, false) }));
+                Array.AsReadOnly(new[] { new PrestartRoomMember(hostUserId, PlayerPosition.South, now, false) }),
+                new System.Collections.ObjectModel.ReadOnlyDictionary<PlayerPosition, string>(new Dictionary<PlayerPosition, string>()),
+                MultiplayerRoomStatus.WaitingForPlayers);
             this.prestartRooms.Add(id, room);
             return ValueTask.FromResult(room);
         }
@@ -55,6 +57,38 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
         CancellationToken cancellationToken) =>
         this.MutatePrestart(roomId, room => MultiplayerPrestartRules.SetReady(room, userId, isReady), cancellationToken);
 
+    public ValueTask<PrestartRoomResult> SetBotAsync(string roomId, string userId, PlayerPosition seat, string? profile, CancellationToken cancellationToken) =>
+        this.MutatePrestart(roomId, room => MultiplayerPrestartRules.SetBot(room, userId, seat, profile), cancellationToken);
+
+    public ValueTask<PrestartRoomResult> BeginPrestartAsync(string roomId, string userId, CancellationToken cancellationToken) =>
+        this.MutatePrestart(roomId, room => MultiplayerPrestartRules.Begin(room, userId), cancellationToken);
+
+    public ValueTask<PrestartRoomResult> FinishPrestartAsync(string roomId, string userId, bool success, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (this.sync)
+        {
+            if (!this.prestartRooms.TryGetValue(roomId, out var room))
+            {
+                return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.NotFound));
+            }
+
+            if (!string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+            {
+                return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.NotHost));
+            }
+
+            if (room.Status != MultiplayerRoomStatus.Starting)
+            {
+                return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.LobbyClosed));
+            }
+
+            room = room with { Status = success ? MultiplayerRoomStatus.Started : MultiplayerRoomStatus.WaitingForPlayers };
+            this.prestartRooms[roomId] = room;
+            return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.Success, room));
+        }
+    }
+
     private ValueTask<PrestartRoomResult> MutatePrestart(
         string roomId,
         Func<PrestartMultiplayerRoom, PrestartRoomResult> mutation,
@@ -66,6 +100,11 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
             if (!this.prestartRooms.TryGetValue(roomId, out var room))
             {
                 return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.NotFound));
+            }
+
+            if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+            {
+                return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.LobbyClosed));
             }
 
             var result = mutation(room);

@@ -2,12 +2,15 @@
 
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Claims;
 using System.Security.Cryptography;
 
 using Belot.Engine.Players;
 using Belot.WebApi;
 
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 using Npgsql;
 
@@ -23,6 +26,7 @@ public sealed class MultiplayerPrestartRepositoryTests
     {
         var repository = new InMemoryMultiplayerRoomRepository();
         await ExercisePrestartAsync(repository, repository, repository);
+        await ExerciseBotsAndStartAsync(repository, repository, repository);
     }
 
     [PostgresPrestartFact]
@@ -63,6 +67,7 @@ public sealed class MultiplayerPrestartRepositoryTests
             (await legacy.JoinAsync(legacyRoom.RoomId, "legacy-member", PlayerPosition.North, hash, Cancellation)).Status);
 
         await ApplyMigrationAsync(dataSource, "004_multiplayer_prestart_members.sql");
+        await ApplyMigrationAsync(dataSource, "005_multiplayer_prestart_bots.sql");
         var first = new PostgresMultiplayerRoomRepository(dataSource);
         var second = new PostgresMultiplayerRoomRepository(dataSource);
         var migrated = await first.FindAsync(legacyRoom.RoomId, Cancellation);
@@ -82,6 +87,7 @@ public sealed class MultiplayerPrestartRepositoryTests
             (await first.CompleteStartAsync(legacyRoom.RoomId, "legacy-host", Cancellation)).Status);
         Assert.Null(await first.FindPrestartAsync(legacyRoom.RoomId, Cancellation));
         await ExercisePrestartAsync(first, second, first);
+        await ExerciseBotsAndStartAsync(first, second, first);
 
         await using var verifyConnection = await dataSource.OpenConnectionAsync();
         await using (var versionChecks = new NpgsqlCommand(
@@ -101,15 +107,21 @@ public sealed class MultiplayerPrestartRepositoryTests
                 has_table_privilege('anon', oid, 'SELECT'),
                 has_table_privilege('authenticated', oid, 'SELECT'),
                 EXISTS (SELECT 1 FROM aclexplode(COALESCE(relacl, acldefault('r', relowner))) a WHERE a.grantee = 0)
-            FROM pg_class WHERE oid = 'public.multiplayer_prestart_members'::regclass;
+            FROM pg_class WHERE oid IN ('public.multiplayer_prestart_members'::regclass, 'public.multiplayer_prestart_bots'::regclass);
             """,
             verifyConnection);
         await using var reader = await permissions.ExecuteReaderAsync();
-        Assert.True(await reader.ReadAsync());
-        Assert.True(reader.GetBoolean(0));
-        Assert.False(reader.GetBoolean(1));
-        Assert.False(reader.GetBoolean(2));
-        Assert.False(reader.GetBoolean(3));
+        var permissionRows = 0;
+        while (await reader.ReadAsync())
+        {
+            permissionRows++;
+            Assert.True(reader.GetBoolean(0));
+            Assert.False(reader.GetBoolean(1));
+            Assert.False(reader.GetBoolean(2));
+            Assert.False(reader.GetBoolean(3));
+        }
+
+        Assert.Equal(2, permissionRows);
     }
 
     [Fact]
@@ -238,6 +250,133 @@ public sealed class MultiplayerPrestartRepositoryTests
         Assert.Single(duplicate, result => result.Status == PrestartRoomStatus.Success);
         Assert.Single(duplicate, result => result.Status == PrestartRoomStatus.AlreadyMember);
     }
+
+    private static async Task ExerciseBotsAndStartAsync(
+        IMultiplayerPrestartRepository repository,
+        IMultiplayerPrestartRepository other,
+        IMultiplayerRoomRepository legacy)
+    {
+        using var factory = new ApiFactory();
+        using var client = factory.CreateClient();
+        var store = factory.Services.GetRequiredService<MultiplayerGameStore>();
+        var realtime = factory.Services.GetRequiredService<IMultiplayerRealtimePublisher>();
+        var games = new MultiplayerGameService(legacy, repository, store, NullLogger<MultiplayerGameService>.Instance, realtime);
+        var otherStore = new MultiplayerGameStore(new ConfigurationBuilder().Build());
+        var otherGames = new MultiplayerGameService(legacy, other, otherStore, NullLogger<MultiplayerGameService>.Instance, realtime);
+
+        var room = await repository.CreatePrestartAsync("host", 4, Cancellation);
+        Assert.Equal(PrestartRoomStatus.NotEnoughPlayers, (await repository.BeginPrestartAsync(room.RoomId, "host", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.AdmitVerifiedAsync(room.RoomId, "guest", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.NotHost, (await repository.SetBotAsync(room.RoomId, "guest", PlayerPosition.East, "random", Cancellation)).Status);
+        Assert.Equal(MultiplayerGameServiceStatus.Forbidden, (await games.StartPrestartAsync(Caller("guest"), room.RoomId, Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.SelectSeatAsync(room.RoomId, "host", PlayerPosition.West, Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.SetBotAsync(room.RoomId, "host", PlayerPosition.South, "random", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.SeatOccupied, (await repository.SelectSeatAsync(room.RoomId, "guest", PlayerPosition.South, Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.MembersNotReady, (await repository.BeginPrestartAsync(room.RoomId, "host", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.SelectSeatAsync(room.RoomId, "guest", PlayerPosition.North, Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.SetPrestartReadyAsync(room.RoomId, "host", true, Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.SetPrestartReadyAsync(room.RoomId, "guest", true, Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.SeatsIncomplete, (await repository.BeginPrestartAsync(room.RoomId, "host", Cancellation)).Status);
+        foreach (var profile in new[] { "random", "beginner", "skilled", "expert", "master" })
+        {
+            Assert.Equal(PrestartRoomStatus.Success, (await repository.SetBotAsync(room.RoomId, "host", PlayerPosition.East, profile, Cancellation)).Status);
+            Assert.Equal(profile, (await other.FindPrestartAsync(room.RoomId, Cancellation))!.Bots[PlayerPosition.East]);
+        }
+
+        Assert.Equal(PrestartRoomStatus.SeatOccupied, (await repository.SetBotAsync(room.RoomId, "host", PlayerPosition.West, "random", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.RoomFull, (await repository.AdmitVerifiedAsync(room.RoomId, "extra", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.SetBotAsync(room.RoomId, "host", PlayerPosition.East, null, Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.SetBotAsync(room.RoomId, "host", PlayerPosition.East, "random", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.NotHost, (await repository.BeginPrestartAsync(room.RoomId, "guest", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.BeginPrestartAsync(room.RoomId, "host", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.LobbyClosed, (await other.BeginPrestartAsync(room.RoomId, "host", Cancellation)).Status);
+        Assert.Equal(PrestartRoomStatus.Success, (await repository.FinishPrestartAsync(room.RoomId, "host", false, Cancellation)).Status);
+        var starts = await Task.WhenAll(
+            Task.Run(() => games.StartPrestartAsync(Caller("host"), room.RoomId, Cancellation)),
+            Task.Run(() => otherGames.StartPrestartAsync(Caller("host"), room.RoomId, Cancellation)));
+        Assert.Single(starts, result => result.Status == MultiplayerGameServiceStatus.Success);
+        Assert.Single(starts, result => result.Status is MultiplayerGameServiceStatus.Conflict or MultiplayerGameServiceStatus.Gone);
+        var winningGames = starts[0].Status == MultiplayerGameServiceStatus.Success ? games : otherGames;
+        var active = Assert.IsType<ActiveMultiplayerGame>(store.Find(room.RoomId) ?? otherStore.Find(room.RoomId));
+        Assert.True(store.Find(room.RoomId) is null || otherStore.Find(room.RoomId) is null);
+        Assert.Equal("random", active.Bots["South"]);
+        Assert.Equal("random", active.Bots["East"]);
+        Assert.NotNull(active.Players[PlayerPosition.South.Index()]);
+        Assert.Null(active.Players[PlayerPosition.West.Index()]);
+        Assert.Equal(PlayerPosition.West | PlayerPosition.North, active.Match.HumanSeats);
+        Assert.Contains(active.Match.ToMove, new[] { PlayerPosition.West, PlayerPosition.North });
+        var hostSnapshot = (await winningGames.GetSnapshotAsync(Caller("host"), room.RoomId, Cancellation)).Snapshot!;
+        var guestSnapshot = (await winningGames.GetSnapshotAsync(Caller("guest"), room.RoomId, Cancellation)).Snapshot!;
+        Assert.Equal(PlayerPosition.West, hostSnapshot.YourSeat);
+        Assert.Equal(PlayerPosition.North, guestSnapshot.YourSeat);
+        Assert.True(hostSnapshot.LastEventSequence >= 0);
+        Assert.Equal(active.Match.GetView(PlayerPosition.West).Hand.Select(CardDto.From), hostSnapshot.State.Hand);
+        Assert.Equal(active.Match.GetView(PlayerPosition.North).Hand.Select(CardDto.From), guestSnapshot.State.Hand);
+        Assert.Equal(MultiplayerGameServiceStatus.Forbidden, (await winningGames.GetSnapshotAsync(Caller("outsider"), room.RoomId, Cancellation)).Status);
+        var actor = active.Match.ToMove == PlayerPosition.West ? "host" : "guest";
+        var move = await winningGames.SubmitActionAsync(
+            Caller(actor),
+            room.RoomId,
+            new MultiplayerGameActionRequest { ExpectedRevision = 0, IdempotencyKey = "first-human-action", Bid = "Pass" },
+            Cancellation);
+        Assert.Equal(MultiplayerGameServiceStatus.Success, move.Status);
+        Assert.Equal(PrestartRoomStatus.LobbyClosed, (await repository.SetBotAsync(room.RoomId, "host", PlayerPosition.South, null, Cancellation)).Status);
+
+        var raceRoom = await repository.CreatePrestartAsync("race-host", 4, Cancellation);
+        await repository.AdmitVerifiedAsync(raceRoom.RoomId, "race-guest", Cancellation);
+        var race = await Task.WhenAll(
+            Task.Run(async () => await repository.SelectSeatAsync(raceRoom.RoomId, "race-guest", PlayerPosition.East, Cancellation)),
+            Task.Run(async () => await other.SetBotAsync(raceRoom.RoomId, "race-host", PlayerPosition.East, "random", Cancellation)));
+        Assert.Single(race, result => result.Status == PrestartRoomStatus.Success);
+        Assert.Single(race, result => result.Status == PrestartRoomStatus.SeatOccupied);
+
+        var capacity = await repository.CreatePrestartAsync("capacity", 4, Cancellation);
+        await repository.AdmitVerifiedAsync(capacity.RoomId, "a", Cancellation);
+        await repository.AdmitVerifiedAsync(capacity.RoomId, "b", Cancellation);
+        await repository.AdmitVerifiedAsync(capacity.RoomId, "c", Cancellation);
+        Assert.Equal(PrestartRoomStatus.RoomFull, (await repository.SetBotAsync(capacity.RoomId, "capacity", PlayerPosition.East, "random", Cancellation)).Status);
+
+        foreach (var profile in new[] { "random", "beginner", "skilled", "expert", "master" })
+        {
+            var group = await repository.CreatePrestartAsync($"profile-{profile}", 4, Cancellation);
+            await repository.AdmitVerifiedAsync(group.RoomId, "guest", Cancellation);
+            await repository.SelectSeatAsync(group.RoomId, "guest", PlayerPosition.North, Cancellation);
+            await repository.SetPrestartReadyAsync(group.RoomId, $"profile-{profile}", true, Cancellation);
+            await repository.SetPrestartReadyAsync(group.RoomId, "guest", true, Cancellation);
+            await repository.SetBotAsync(group.RoomId, $"profile-{profile}", PlayerPosition.East, profile, Cancellation);
+            await repository.SetBotAsync(group.RoomId, $"profile-{profile}", PlayerPosition.West, "random", Cancellation);
+            Assert.Equal(MultiplayerGameServiceStatus.Success, (await games.StartPrestartAsync(Caller($"profile-{profile}"), group.RoomId, Cancellation)).Status);
+            var game = store.Find(group.RoomId)!;
+            Assert.Equal(BotProfiles.Create(profile).GetType(), game.Players[PlayerPosition.East.Index()]!.GetType());
+        }
+
+        foreach (var humanCount in new[] { 3, 4 })
+        {
+            var group = await repository.CreatePrestartAsync($"host-{humanCount}", 4, Cancellation);
+            var seats = new[] { PlayerPosition.South, PlayerPosition.East, PlayerPosition.North, PlayerPosition.West };
+            for (var index = 1; index < humanCount; index++)
+            {
+                var user = $"guest-{index}";
+                Assert.Equal(PrestartRoomStatus.Success, (await repository.AdmitVerifiedAsync(group.RoomId, user, Cancellation)).Status);
+                Assert.Equal(PrestartRoomStatus.Success, (await repository.SelectSeatAsync(group.RoomId, user, seats[index], Cancellation)).Status);
+                Assert.Equal(PrestartRoomStatus.Success, (await repository.SetPrestartReadyAsync(group.RoomId, user, true, Cancellation)).Status);
+            }
+
+            Assert.Equal(PrestartRoomStatus.Success, (await repository.SetPrestartReadyAsync(group.RoomId, $"host-{humanCount}", true, Cancellation)).Status);
+            for (var index = humanCount; index < 4; index++)
+            {
+                Assert.Equal(PrestartRoomStatus.Success, (await repository.SetBotAsync(group.RoomId, $"host-{humanCount}", seats[index], "beginner", Cancellation)).Status);
+            }
+
+            var started = await games.StartPrestartAsync(Caller($"host-{humanCount}"), group.RoomId, Cancellation);
+            Assert.Equal(MultiplayerGameServiceStatus.Success, started.Status);
+            Assert.Equal(humanCount, started.Room!.Members.Count);
+            Assert.Equal(4 - humanCount, store.Find(group.RoomId)!.Bots.Count);
+        }
+    }
+
+    private static ClaimsPrincipal Caller(string userId) =>
+        new(new ClaimsIdentity(new[] { new Claim("sub", userId) }, "test"));
 
     private static async Task ApplyMigrationAsync(NpgsqlDataSource dataSource, string name)
     {

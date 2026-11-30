@@ -77,7 +77,16 @@ internal sealed partial class PostgresMultiplayerRoomRepository : IMultiplayerRo
     public async ValueTask<MultiplayerRoom?> FindAsync(string roomId, CancellationToken cancellationToken)
     {
         await using var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
-        return await ReadRoomAsync(connection, transaction: null, roomId, cancellationToken);
+        var room = await ReadRoomAsync(connection, transaction: null, roomId, cancellationToken);
+        if (room is not null)
+        {
+            return room;
+        }
+
+        var prestart = await ReadPrestartAsync(connection, transaction: null, roomId, cancellationToken);
+        return prestart?.Status == MultiplayerRoomStatus.Started
+            ? MultiplayerPrestartRules.ToGameplayRoom(prestart)
+            : null;
     }
 
     public async ValueTask<RoomMembership?> FindMembershipAsync(

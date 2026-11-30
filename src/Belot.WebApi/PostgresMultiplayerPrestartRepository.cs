@@ -76,6 +76,50 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         CancellationToken cancellationToken) =>
         this.MutatePrestartAsync(roomId, room => MultiplayerPrestartRules.SetReady(room, userId, isReady), cancellationToken);
 
+    public ValueTask<PrestartRoomResult> SetBotAsync(string roomId, string userId, PlayerPosition seat, string? profile, CancellationToken cancellationToken) =>
+        this.MutatePrestartAsync(roomId, room => MultiplayerPrestartRules.SetBot(room, userId, seat, profile), cancellationToken);
+
+    public ValueTask<PrestartRoomResult> BeginPrestartAsync(string roomId, string userId, CancellationToken cancellationToken) =>
+        this.MutatePrestartAsync(roomId, room => MultiplayerPrestartRules.Begin(room, userId), cancellationToken);
+
+    public async ValueTask<PrestartRoomResult> FinishPrestartAsync(string roomId, string userId, bool success, CancellationToken cancellationToken)
+    {
+        await using var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken);
+        await using (var command = new NpgsqlCommand(
+            "SELECT host_user_id, status FROM multiplayer_rooms WHERE room_id = @room_id AND room_version = 2 FOR UPDATE;",
+            connection, transaction))
+        {
+            command.Parameters.AddWithValue("room_id", roomId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotFound);
+            }
+
+            if (!string.Equals(reader.GetString(0), userId, StringComparison.Ordinal))
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotHost);
+            }
+
+            if (reader.GetString(1) != nameof(MultiplayerRoomStatus.Starting))
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
+            }
+        }
+
+        await using (var command = new NpgsqlCommand("UPDATE multiplayer_rooms SET status = @status WHERE room_id = @room_id;", connection, transaction))
+        {
+            command.Parameters.AddWithValue("room_id", roomId);
+            command.Parameters.AddWithValue("status", success ? nameof(MultiplayerRoomStatus.Started) : nameof(MultiplayerRoomStatus.WaitingForPlayers));
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        var room = await ReadPrestartAsync(connection, transaction, roomId, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return new PrestartRoomResult(PrestartRoomStatus.Success, room);
+    }
+
     private async ValueTask<PrestartRoomResult> MutatePrestartAsync(
         string roomId,
         Func<PrestartMultiplayerRoom, PrestartRoomResult> mutation,
@@ -125,6 +169,38 @@ internal sealed partial class PostgresMultiplayerRoomRepository
                 insert.Parameters.AddWithValue("is_ready", member.IsReady);
                 await insert.ExecuteNonQueryAsync(cancellationToken);
             }
+
+            foreach (var seat in room.Bots.Keys.Union(result.Room!.Bots.Keys))
+            {
+                room.Bots.TryGetValue(seat, out var previous);
+                result.Room.Bots.TryGetValue(seat, out var next);
+                if (previous == next)
+                {
+                    continue;
+                }
+
+                await using var botCommand = new NpgsqlCommand(
+                    next is null
+                        ? "DELETE FROM multiplayer_prestart_bots WHERE room_id = @room_id AND seat = @seat;"
+                        : "INSERT INTO multiplayer_prestart_bots (room_id, seat, profile_id) VALUES (@room_id, @seat, @profile) ON CONFLICT (room_id, seat) DO UPDATE SET profile_id = EXCLUDED.profile_id;",
+                    connection, transaction);
+                botCommand.Parameters.AddWithValue("room_id", roomId);
+                botCommand.Parameters.AddWithValue("seat", seat.ToString());
+                if (next is not null)
+                {
+                    botCommand.Parameters.AddWithValue("profile", next);
+                }
+
+                await botCommand.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            if (result.Room.Status != room.Status)
+            {
+                await using var update = new NpgsqlCommand("UPDATE multiplayer_rooms SET status = @status WHERE room_id = @room_id;", connection, transaction);
+                update.Parameters.AddWithValue("room_id", roomId);
+                update.Parameters.AddWithValue("status", result.Room.Status.ToString());
+                await update.ExecuteNonQueryAsync(cancellationToken);
+            }
         }
 
         await transaction.CommitAsync(cancellationToken);
@@ -140,7 +216,9 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         await using var command = new NpgsqlCommand(
             """
             SELECT room.host_user_id, room.created_at, room.maximum_human_players,
-                member.user_id, member.seat, member.joined_at, member.is_ready
+                member.user_id, member.seat, member.joined_at, member.is_ready, room.status,
+                COALESCE((SELECT jsonb_object_agg(bot.seat, bot.profile_id)
+                    FROM multiplayer_prestart_bots bot WHERE bot.room_id = room.room_id), '{}'::jsonb)::text
             FROM multiplayer_rooms AS room
             JOIN multiplayer_prestart_members AS member ON member.room_id = room.room_id
             WHERE room.room_id = @room_id AND room.room_version = 2
@@ -158,6 +236,10 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         var host = reader.GetString(0);
         var created = reader.GetFieldValue<DateTimeOffset>(1);
         var maximum = reader.GetInt16(2);
+        var status = Enum.Parse<MultiplayerRoomStatus>(reader.GetString(7));
+        var botData = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(8))
+            ?? throw new InvalidOperationException("Stored prestart bot configuration is invalid.");
+        var bots = botData.ToDictionary(item => Enum.Parse<PlayerPosition>(item.Key), item => item.Value);
         var members = new List<PrestartRoomMember>();
         do
         {
@@ -174,6 +256,8 @@ internal sealed partial class PostgresMultiplayerRoomRepository
             host,
             created,
             maximum,
-            members.AsReadOnly());
+            members.AsReadOnly(),
+            new System.Collections.ObjectModel.ReadOnlyDictionary<PlayerPosition, string>(bots),
+            status);
     }
 }

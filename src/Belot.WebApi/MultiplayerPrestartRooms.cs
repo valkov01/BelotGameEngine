@@ -13,7 +13,9 @@ internal sealed record PrestartMultiplayerRoom(
     string HostUserId,
     DateTimeOffset CreatedAt,
     int MaximumHumanPlayers,
-    IReadOnlyList<PrestartRoomMember> Members);
+    IReadOnlyList<PrestartRoomMember> Members,
+    IReadOnlyDictionary<PlayerPosition, string> Bots,
+    MultiplayerRoomStatus Status);
 
 internal enum PrestartRoomStatus
 {
@@ -26,6 +28,10 @@ internal enum PrestartRoomStatus
     MemberReady,
     SeatRequired,
     LobbyClosed,
+    NotHost,
+    NotEnoughPlayers,
+    MembersNotReady,
+    SeatsIncomplete,
 }
 
 internal sealed record PrestartRoomResult(PrestartRoomStatus Status, PrestartMultiplayerRoom? Room = null);
@@ -53,6 +59,12 @@ internal interface IMultiplayerPrestartRepository
         string userId,
         bool isReady,
         CancellationToken cancellationToken);
+
+    ValueTask<PrestartRoomResult> SetBotAsync(string roomId, string userId, PlayerPosition seat, string? profile, CancellationToken cancellationToken);
+
+    ValueTask<PrestartRoomResult> BeginPrestartAsync(string roomId, string userId, CancellationToken cancellationToken);
+
+    ValueTask<PrestartRoomResult> FinishPrestartAsync(string roomId, string userId, bool success, CancellationToken cancellationToken);
 }
 
 internal static class MultiplayerPrestartRules
@@ -82,7 +94,7 @@ internal static class MultiplayerPrestartRules
             return new PrestartRoomResult(PrestartRoomStatus.AlreadyMember, room);
         }
 
-        if (room.Members.Count >= room.MaximumHumanPlayers)
+        if (room.Members.Count >= room.MaximumHumanPlayers || room.Members.Count + room.Bots.Count >= 4)
         {
             return new PrestartRoomResult(PrestartRoomStatus.RoomFull, room);
         }
@@ -114,7 +126,7 @@ internal static class MultiplayerPrestartRules
             return new PrestartRoomResult(PrestartRoomStatus.MemberReady, room);
         }
 
-        if (seat is not null && room.Members.Any(other => other.Seat == seat))
+        if (seat is not null && (room.Members.Any(other => other.Seat == seat) || room.Bots.ContainsKey(seat.Value)))
         {
             return new PrestartRoomResult(PrestartRoomStatus.SeatOccupied, room);
         }
@@ -137,6 +149,95 @@ internal static class MultiplayerPrestartRules
         }
 
         return Replace(room, member with { IsReady = isReady });
+    }
+
+    public static PrestartRoomResult SetBot(PrestartMultiplayerRoom room, string userId, PlayerPosition seat, string? profile)
+    {
+        ValidateUserId(userId);
+        if (seat is not (PlayerPosition.South or PlayerPosition.East or PlayerPosition.North or PlayerPosition.West))
+        {
+            throw new ArgumentOutOfRangeException(nameof(seat));
+        }
+
+        if (profile is not null && !BotProfiles.IsValid(profile))
+        {
+            throw new ArgumentException("Invalid bot profile.", nameof(profile));
+        }
+
+        if (!string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.NotHost, room);
+        }
+
+        if (profile is not null && room.Members.Any(member => member.Seat == seat))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.SeatOccupied, room);
+        }
+
+        if (profile is not null && !room.Bots.ContainsKey(seat) && room.Members.Count + room.Bots.Count >= 4)
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.RoomFull, room);
+        }
+
+        var bots = new Dictionary<PlayerPosition, string>(room.Bots);
+        if (profile is null)
+        {
+            bots.Remove(seat);
+        }
+        else
+        {
+            bots[seat] = profile.ToLowerInvariant();
+        }
+
+        return new PrestartRoomResult(PrestartRoomStatus.Success, room with
+        {
+            Bots = new System.Collections.ObjectModel.ReadOnlyDictionary<PlayerPosition, string>(bots),
+        });
+    }
+
+    public static PrestartRoomResult Begin(PrestartMultiplayerRoom room, string userId)
+    {
+        ValidateUserId(userId);
+        if (!string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.NotHost, room);
+        }
+
+        if (room.Members.Count < 2)
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.NotEnoughPlayers, room);
+        }
+
+        if (room.Members.Any(member => member.Seat is null || !member.IsReady))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.MembersNotReady, room);
+        }
+
+        if (room.Members.Count + room.Bots.Count != 4)
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.SeatsIncomplete, room);
+        }
+
+        return new PrestartRoomResult(PrestartRoomStatus.Success, room with { Status = MultiplayerRoomStatus.Starting });
+    }
+
+    public static MultiplayerRoom ToGameplayRoom(PrestartMultiplayerRoom room)
+    {
+        if (room.Members.Any(member => member.Seat is null))
+        {
+            throw new InvalidOperationException("Unseated members cannot participate in a game.");
+        }
+
+        var members = room.Members.Select(member => new RoomMembership(
+            room.RoomId, member.UserId, member.Seat!.Value, member.UserId == room.HostUserId, member.JoinedAt, member.IsReady)).ToArray();
+        var seats = InMemoryMultiplayerRoomRepository.SeatsInEngineOrder.Select(position =>
+        {
+            var member = members.FirstOrDefault(candidate => candidate.Seat == position);
+            return new MultiplayerSeat(position, member?.UserId, member?.IsHost ?? false, member?.IsReady ?? false, room.Bots.GetValueOrDefault(position));
+        }).ToArray();
+        var bots = room.Bots.ToDictionary(bot => bot.Key.ToString(), bot => bot.Value, StringComparer.Ordinal);
+        return new MultiplayerRoom(room.RoomId, room.HostUserId, room.CreatedAt, room.Status, room.MaximumHumanPlayers,
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(bots), Array.AsReadOnly(seats), Array.AsReadOnly(members));
     }
 
     private static PrestartRoomResult Replace(PrestartMultiplayerRoom room, PrestartRoomMember replacement) =>

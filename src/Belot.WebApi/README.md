@@ -198,10 +198,15 @@ Migration [`004_multiplayer_prestart_members.sql`](./Migrations/004_multiplayer_
 adds version-2 prestart rooms and independent members with optional seats. Existing rooms remain
 version 1 and continue using their existing membership, invitation and start behavior. Version-2
 admission and seat changes are internal repository operations only: callers must validate identity
-and invitation authorization before admission. No public admission endpoint, invitation redemption,
-or version-2 game-start integration is provided yet. Bot assignment for all four seats, including
-South, remains a separate decision; no bot profiles or legacy invitation credentials are fabricated.
-Apply the migrations manually in order only to an authorized database; the API does not run them.
+and invitation authorization before admission. No public admission, bot-management or version-2
+start endpoint or invitation redemption is provided yet. Migration
+[`005_multiplayer_prestart_bots.sql`](./Migrations/005_multiplayer_prestart_bots.sql) adds explicit
+bot assignment for every seat, including South. Only the host can manage bots or start; every seat
+must be occupied, at least two humans must be present, and every admitted human must be seated and
+ready. Version-1 automatic bot filling is unchanged. Apply migrations manually in order only to an
+authorized database; the API does not run them. Game state remains in-memory and is lost on restart.
+An interrupted version-2 start may leave the persisted lobby in `Starting`; do not automatically
+reopen it while another process could still be starting the game.
 
 ### Example requests
 
