@@ -193,9 +193,9 @@ internal sealed record LobbyInvitationResolution(LobbyInvitationResolveStatus St
 /// link token can never resolve to another target after its numeric code has been reused.
 /// </para>
 /// <para>
-/// Every operation is atomic within this registry's store only. It is not atomic with the owning lobby: Team Matches
-/// are process-local, classic lobbies may be PostgreSQL-backed, and nothing here spans the two. Callers must treat a
-/// registry result as authoritative for credentials only and re-validate the target under its own lock.
+/// The standalone interface operations are atomic within this registry's store only, not with the owning lobby.
+/// Callers must not use a separately resolved credential as admission authorization; provider-specific internal
+/// redemption operations coordinate the invitation and classic Multiplayer prestart room.
 /// </para>
 /// <para>Arguments that can never be valid (malformed ids, undefined modes, impossible lifetimes) throw; every expected outcome is a status.</para>
 /// </summary>

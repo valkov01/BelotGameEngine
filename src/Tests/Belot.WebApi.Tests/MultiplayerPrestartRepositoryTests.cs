@@ -274,6 +274,19 @@ public sealed class MultiplayerPrestartRepositoryTests
         Assert.Equal(PrestartRoomStatus.AlreadyMember, (await registry.RedeemMultiplayerAsync("guest-a", invitation.LinkToken, false)).Status);
         Assert.Equal(3, (await rooms.FindPrestartAsync(room.RoomId, Cancellation))!.Members.Count);
 
+        foreach (var isCode in new[] { true, false })
+        {
+            var sharedRoom = await rooms.CreatePrestartAsync(isCode ? "pin-host" : "link-host", 4, Cancellation);
+            var sharedInvitation = await registry.IssueAsync(new LobbyInvitationRequest(LobbyInvitationMode.Multiplayer, sharedRoom.RoomId));
+            var credential = isCode ? sharedInvitation.Code : sharedInvitation.LinkToken;
+            var sharedResults = await Task.WhenAll(
+                registry.RedeemMultiplayerAsync("shared-a", credential, isCode),
+                otherRegistry.RedeemMultiplayerAsync("shared-b", credential, isCode),
+                registry.RedeemMultiplayerAsync("shared-c", credential, isCode));
+            Assert.All(sharedResults, result => Assert.Equal(PrestartRoomStatus.Success, result.Status));
+            Assert.Equal(4, (await rooms.FindPrestartAsync(sharedRoom.RoomId, Cancellation))!.Members.Count);
+        }
+
         var rotation = await otherRegistry.RotateAsync(request);
         Assert.True(rotation.IsIssued);
         Assert.Equal(PrestartRoomStatus.NotFound, (await registry.RedeemMultiplayerAsync("stale", invitation.Code, true)).Status);

@@ -102,30 +102,9 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!LobbyInvitationCredentials.IsWellFormedLinkToken(linkToken))
-        {
-            return Task.FromResult(LobbyInvitationResolution.NotFound);
-        }
-
-        var verifier = LobbyInvitationCredentials.ComputeLinkTokenVerifier(linkToken);
-        var verifierId = Convert.ToHexString(verifier);
         lock (this.gate)
         {
-            var now = this.GetCurrentTime();
-            if (!this.activeByLinkVerifier.TryGetValue(verifierId, out var invitationId))
-            {
-                return Task.FromResult(LobbyInvitationResolution.NotFound);
-            }
-
-            var record = this.invitations[invitationId].Record;
-            if (!record.IsReserved(now))
-            {
-                return Task.FromResult(LobbyInvitationResolution.NotFound);
-            }
-
-            return Task.FromResult(record.IsAdmissionOpen(now)
-                ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, record)
-                : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, record));
+            return Task.FromResult(this.ResolveByLinkToken(linkToken));
         }
     }
 
@@ -134,52 +113,41 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!LobbyInvitationCredentials.IsWellFormedCode(code))
-        {
-            return Task.FromResult(LobbyInvitationResolution.NotFound);
-        }
-
         lock (this.gate)
         {
-            var now = this.GetCurrentTime();
-            if (!this.HasCompleteKeyRing(now))
+            return Task.FromResult(this.ResolveByCode(code));
+        }
+    }
+
+    /// <summary>Redeems a credential for a user whose identity has already been authenticated by trusted server code.</summary>
+    internal Task<PrestartRoomResult> RedeemMultiplayerAsync(
+        InMemoryMultiplayerRoomRepository rooms,
+        string userId,
+        string? credential,
+        bool isCode,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        // All operations spanning both stores must acquire the registry before the room.
+        lock (this.gate)
+        {
+            var resolution = this.ResolveCredential(credential, isCode);
+            if (resolution.Status != LobbyInvitationResolveStatus.Resolved || resolution.Invitation?.Mode != LobbyInvitationMode.Multiplayer)
             {
-                return Task.FromResult(LobbyInvitationResolution.NotFound);
+                return Task.FromResult(new PrestartRoomResult(PrestartRoomStatus.NotFound));
             }
 
-            StoredInvitation? found = null;
-            foreach (var invitation in this.invitations.Values)
+            var invitationId = resolution.Invitation.InvitationId;
+            var result = rooms.AdmitWithRevalidation(resolution.Invitation.TargetId, userId, () =>
             {
-                if (!invitation.Record.IsReserved(now))
-                {
-                    continue;
-                }
-
-                var verifier = this.settings.KeyRing.TryComputeCodeVerifier(invitation.Record.CodeKeyId, code);
-                if (verifier is null)
-                {
-                    return Task.FromResult(LobbyInvitationResolution.NotFound);
-                }
-
-                if (LobbyInvitationCredentials.VerifiersEqual(verifier, invitation.CodeVerifier))
-                {
-                    if (found is not null)
-                    {
-                        return Task.FromResult(LobbyInvitationResolution.NotFound);
-                    }
-
-                    found = invitation;
-                }
-            }
-
-            if (found is null)
-            {
-                return Task.FromResult(LobbyInvitationResolution.NotFound);
-            }
-
-            return Task.FromResult(found.Record.IsAdmissionOpen(now)
-                ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, found.Record)
-                : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, found.Record));
+                var current = this.ResolveCredential(credential, isCode);
+                return current.Status == LobbyInvitationResolveStatus.Resolved
+                    && current.Invitation?.InvitationId == invitationId
+                    && current.Invitation.Mode == LobbyInvitationMode.Multiplayer;
+            });
+            return Task.FromResult(result);
         }
     }
 
@@ -304,6 +272,82 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
             this.PruneReleased(now);
             return Task.FromResult(orphaned.Length);
         }
+    }
+
+    private LobbyInvitationResolution ResolveCredential(string? credential, bool isCode) =>
+        isCode ? this.ResolveByCode(credential) : this.ResolveByLinkToken(credential);
+
+    private LobbyInvitationResolution ResolveByLinkToken(string? linkToken)
+    {
+        if (!LobbyInvitationCredentials.IsWellFormedLinkToken(linkToken))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        var verifierId = Convert.ToHexString(LobbyInvitationCredentials.ComputeLinkTokenVerifier(linkToken));
+        var now = this.GetCurrentTime();
+        if (!this.activeByLinkVerifier.TryGetValue(verifierId, out var invitationId))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        var record = this.invitations[invitationId].Record;
+        if (!record.IsReserved(now))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        return record.IsAdmissionOpen(now)
+            ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, record)
+            : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, record);
+    }
+
+    private LobbyInvitationResolution ResolveByCode(string? code)
+    {
+        if (!LobbyInvitationCredentials.IsWellFormedCode(code))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        var now = this.GetCurrentTime();
+        if (!this.HasCompleteKeyRing(now))
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        StoredInvitation? found = null;
+        foreach (var invitation in this.invitations.Values)
+        {
+            if (!invitation.Record.IsReserved(now))
+            {
+                continue;
+            }
+
+            var verifier = this.settings.KeyRing.TryComputeCodeVerifier(invitation.Record.CodeKeyId, code);
+            if (verifier is null)
+            {
+                return LobbyInvitationResolution.NotFound;
+            }
+
+            if (LobbyInvitationCredentials.VerifiersEqual(verifier, invitation.CodeVerifier))
+            {
+                if (found is not null)
+                {
+                    return LobbyInvitationResolution.NotFound;
+                }
+
+                found = invitation;
+            }
+        }
+
+        if (found is null)
+        {
+            return LobbyInvitationResolution.NotFound;
+        }
+
+        return found.Record.IsAdmissionOpen(now)
+            ? new LobbyInvitationResolution(LobbyInvitationResolveStatus.Resolved, found.Record)
+            : new LobbyInvitationResolution(LobbyInvitationResolveStatus.AdmissionClosed, found.Record);
     }
 
     private LobbyInvitationIssueResult TryIssue(

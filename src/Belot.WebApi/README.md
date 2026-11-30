@@ -198,8 +198,8 @@ Migration [`004_multiplayer_prestart_members.sql`](./Migrations/004_multiplayer_
 adds version-2 prestart rooms and independent members with optional seats. Existing rooms remain
 version 1 and continue using their existing membership, invitation and start behavior. Version-2
 admission and seat changes are internal repository operations only: callers must validate identity
-and invitation authorization before admission. No public admission, bot-management or version-2
-start endpoint or invitation redemption is provided yet. Migration
+and invitation authorization before admission. No public admission, bot-management, version-2
+start endpoint or invitation-redemption endpoint is provided yet. Migration
 [`005_multiplayer_prestart_bots.sql`](./Migrations/005_multiplayer_prestart_bots.sql) adds explicit
 bot assignment for every seat, including South. Only the host can manage bots or start; every seat
 must be occupied, at least two humans must be present, and every admitted human must be seated and
@@ -207,10 +207,12 @@ ready. Version-1 automatic bot filling is unchanged. Apply migrations manually i
 authorized database; the API does not run them. Game state remains in-memory and is lost on restart.
 An interrupted version-2 start may leave the persisted lobby in `Starting`; do not automatically
 reopen it while another process could still be starting the game.
-PostgreSQL also provides an internal credential-redemption primitive for authenticated server
-callers: it holds the invitation advisory lock before locking the room and commits membership in
-the same transaction. This is not a public endpoint or complete invitation lifecycle integration;
-callers must not use a separately resolved credential as admission authorization.
+Both providers have an internal credential-redemption primitive for authenticated server callers.
+PostgreSQL takes the invitation advisory lock before the room lock and commits membership in the
+same transaction; the in-memory provider takes the registry lock before the room lock and holds
+both through membership publication. Both revalidate the credential after waiting for the room.
+This is not a public endpoint or complete invitation lifecycle integration; callers must not use a
+separately resolved credential as admission authorization.
 
 ### Example requests
 

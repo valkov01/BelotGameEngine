@@ -43,6 +43,16 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
     public ValueTask<PrestartRoomResult> AdmitVerifiedAsync(string roomId, string userId, CancellationToken cancellationToken) =>
         this.MutatePrestart(roomId, room => MultiplayerPrestartRules.Admit(room, userId), cancellationToken);
 
+    internal PrestartRoomResult AdmitWithRevalidation(string roomId, string userId, Func<bool> revalidate)
+    {
+        lock (this.sync)
+        {
+            return this.MutatePrestartLocked(roomId, room => revalidate()
+                ? MultiplayerPrestartRules.Admit(room, userId)
+                : new PrestartRoomResult(PrestartRoomStatus.NotFound));
+        }
+    }
+
     public ValueTask<PrestartRoomResult> SelectSeatAsync(
         string roomId,
         string userId,
@@ -97,23 +107,30 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
         cancellationToken.ThrowIfCancellationRequested();
         lock (this.sync)
         {
-            if (!this.prestartRooms.TryGetValue(roomId, out var room))
-            {
-                return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.NotFound));
-            }
-
-            if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
-            {
-                return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.LobbyClosed));
-            }
-
-            var result = mutation(room);
-            if (result.Status == PrestartRoomStatus.Success)
-            {
-                this.prestartRooms[roomId] = result.Room!;
-            }
-
-            return ValueTask.FromResult(result);
+            return ValueTask.FromResult(this.MutatePrestartLocked(roomId, mutation));
         }
+    }
+
+    private PrestartRoomResult MutatePrestartLocked(
+        string roomId,
+        Func<PrestartMultiplayerRoom, PrestartRoomResult> mutation)
+    {
+        if (!this.prestartRooms.TryGetValue(roomId, out var room))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.NotFound);
+        }
+
+        if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
+        }
+
+        var result = mutation(room);
+        if (result.Status == PrestartRoomStatus.Success)
+        {
+            this.prestartRooms[roomId] = result.Room!;
+        }
+
+        return result;
     }
 }
