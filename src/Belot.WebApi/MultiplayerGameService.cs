@@ -290,6 +290,10 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
 
     private readonly IMultiplayerRealtimePublisher realtime;
 
+    private readonly Func<ICoordinatedMultiplayerStart> coordinatedStart;
+
+    private readonly Func<MultiplayerRoom, ActiveMultiplayerGame> createGame;
+
     private readonly SemaphoreSlim startGate = new(1, 1);
 
     public MultiplayerGameService(
@@ -297,13 +301,17 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         IMultiplayerPrestartRepository prestartRooms,
         MultiplayerGameStore games,
         ILogger<MultiplayerGameService> logger,
-        IMultiplayerRealtimePublisher realtime)
+        IMultiplayerRealtimePublisher realtime,
+        Func<ICoordinatedMultiplayerStart> coordinatedStart,
+        Func<MultiplayerRoom, ActiveMultiplayerGame>? createGame = null)
     {
         this.rooms = rooms;
         this.prestartRooms = prestartRooms;
         this.games = games;
         this.logger = logger;
         this.realtime = realtime;
+        this.coordinatedStart = coordinatedStart;
+        this.createGame = createGame ?? CreateGame;
     }
 
     public bool IsGameAvailable(string roomId) => this.games.Find(roomId) is not null;
@@ -344,8 +352,9 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
                 return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Unavailable, Error: "The multiplayer game capacity has been reached.");
             }
 
-            var begin = await this.prestartRooms.BeginPrestartAsync(roomId, userId, cancellationToken);
-            if (begin.Status != PrestartRoomStatus.Success || begin.Room is null)
+            var coordinator = this.coordinatedStart();
+            var begin = await coordinator.BeginAsync(roomId, userId, cancellationToken);
+            if (begin.Status != PrestartRoomStatus.Success || begin.Room is null || begin.Lease is null)
             {
                 return new MultiplayerGameServiceResult(
                     begin.Status == PrestartRoomStatus.NotFound ? MultiplayerGameServiceStatus.NotFound
@@ -359,7 +368,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
             var completed = false;
             try
             {
-                active = CreateGame(MultiplayerPrestartRules.ToGameplayRoom(begin.Room));
+                active = this.createGame(MultiplayerPrestartRules.ToGameplayRoom(begin.Room));
                 added = this.games.TryAdd(active);
                 if (!added)
                 {
@@ -380,7 +389,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
                             true);
                     }
 
-                    var finish = await this.prestartRooms.FinishPrestartAsync(roomId, userId, true, CancellationToken.None);
+                    var finish = await coordinator.FinishAsync(begin.Lease, true, CancellationToken.None);
                     if (finish.Status != PrestartRoomStatus.Success || finish.Room is null)
                     {
                         return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Conflict, Error: "The lobby start could not be completed.");
@@ -418,7 +427,11 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
 
                         if (state?.Status == MultiplayerRoomStatus.Starting)
                         {
-                            await this.prestartRooms.FinishPrestartAsync(roomId, userId, false, CancellationToken.None);
+                            var rollback = await coordinator.FinishAsync(begin.Lease, false, CancellationToken.None);
+                            if (rollback.Status != PrestartRoomStatus.Success)
+                            {
+                                this.logger.LogWarning("The owned multiplayer start could not be rolled back: {Status}.", rollback.Status);
+                            }
                         }
                     }
                 }

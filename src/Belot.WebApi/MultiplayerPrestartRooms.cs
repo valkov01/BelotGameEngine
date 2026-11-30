@@ -32,9 +32,24 @@ internal enum PrestartRoomStatus
     NotEnoughPlayers,
     MembersNotReady,
     SeatsIncomplete,
+    InvitationUnavailable,
 }
 
 internal sealed record PrestartRoomResult(PrestartRoomStatus Status, PrestartMultiplayerRoom? Room = null);
+
+internal sealed record PrestartStartLease(string RoomId, string HostUserId, Guid AttemptId, Guid InvitationId)
+{
+    public override string ToString() => nameof(PrestartStartLease);
+}
+
+internal sealed record PrestartStartResult(PrestartRoomStatus Status, PrestartMultiplayerRoom? Room = null, PrestartStartLease? Lease = null);
+
+internal interface ICoordinatedMultiplayerStart
+{
+    Task<PrestartStartResult> BeginAsync(string roomId, string userId, CancellationToken cancellationToken);
+
+    Task<PrestartRoomResult> FinishAsync(PrestartStartLease lease, bool success, CancellationToken cancellationToken);
+}
 
 internal enum PrestartInvitationStatus
 {
@@ -250,7 +265,10 @@ internal static class MultiplayerPrestartRules
             return new PrestartRoomResult(PrestartRoomStatus.MembersNotReady, room);
         }
 
-        if (room.Members.Count + room.Bots.Count != 4)
+        var occupied = room.Members.Select(member => member.Seat!.Value).Concat(room.Bots.Keys).ToArray();
+        if (occupied.Length != 4
+            || occupied.Distinct().Count() != 4
+            || occupied.Any(seat => seat is not (PlayerPosition.South or PlayerPosition.East or PlayerPosition.North or PlayerPosition.West)))
         {
             return new PrestartRoomResult(PrestartRoomStatus.SeatsIncomplete, room);
         }

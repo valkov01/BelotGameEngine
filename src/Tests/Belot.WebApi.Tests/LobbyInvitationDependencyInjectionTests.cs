@@ -24,6 +24,7 @@ public sealed class LobbyInvitationDependencyInjectionTests
         var response = await client.GetAsync("/api/health");
 
         Assert.True(response.IsSuccessStatusCode);
+        Assert.NotNull(factory.Services.GetRequiredService<IMultiplayerGameService>());
         Assert.Throws<LobbyInvitationConfigurationException>(
             () => factory.Services.GetRequiredService<ILobbyInvitationRegistry>());
     }

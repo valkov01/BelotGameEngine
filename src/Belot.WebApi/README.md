@@ -171,7 +171,8 @@ memory; when either connection string is configured, it uses the PostgreSQL regi
 `NpgsqlDataSource` as Multiplayer. PostgreSQL deployments must have migration
 [`003_lobby_invitations.sql`](./Migrations/003_lobby_invitations.sql) applied manually to that
 database, after the `anon` and `authenticated` roles exist. Apply
-[`006_invitation_quarantine.sql`](./Migrations/006_invitation_quarantine.sql) before deploying
+[`006_invitation_quarantine.sql`](./Migrations/006_invitation_quarantine.sql) and
+[`007_prestart_start_attempt.sql`](./Migrations/007_prestart_start_attempt.sql) before deploying
 this version as well. The application does not run or apply migrations automatically.
 All registry writers sharing a database must run a version that honors this migration's per-row
 quarantine before coordinated invitations are used; older writers do not enforce it.
@@ -221,8 +222,13 @@ rotation requires the room to remain waiting. Admission ends 24 hours after room
 after rotation. The code remains reserved until released, with a 10-minute quarantine after release.
 This per-invitation policy is independent of the standalone registry's configured lifetimes and
 quarantine. PostgreSQL uses one transaction with the invitation advisory lock before the room lock;
-in-memory operations hold the registry lock before the room lock. These primitives do not yet
-integrate invitation closure or release with start, cancellation or completion.
+in-memory operations hold the registry lock before the room lock. Coordinated start validates the
+host, admission deadline, reservation, readiness and seats before marking the room `Starting` with
+an attempt token. Engine initialization occurs outside storage locks. On success a second coordinated
+transition closes admission and marks the room `Started` together; on failure only the owning attempt
+may restore `WaitingForPlayers`. The code stays reserved during gameplay. An interrupted attempt is
+not reopened automatically. Cancellation, abandoned-lobby cleanup and completion release remain
+unimplemented.
 
 ### Example requests
 

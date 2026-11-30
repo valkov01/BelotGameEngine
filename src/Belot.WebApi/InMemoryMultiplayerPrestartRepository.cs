@@ -5,6 +5,7 @@ using Belot.Engine.Players;
 internal sealed partial class InMemoryMultiplayerRoomRepository
 {
     private readonly Dictionary<string, PrestartMultiplayerRoom> prestartRooms = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Guid> startAttempts = new(StringComparer.Ordinal);
 
     public ValueTask<PrestartMultiplayerRoom> CreatePrestartAsync(
         string hostUserId,
@@ -105,6 +106,74 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
         }
     }
 
+    internal PrestartStartResult BeginCoordinated(
+        string roomId, string userId, Func<PrestartMultiplayerRoom, Guid?> validateInvitation)
+    {
+        lock (this.sync)
+        {
+            if (!this.prestartRooms.TryGetValue(roomId, out var room))
+            {
+                return new PrestartStartResult(PrestartRoomStatus.NotFound);
+            }
+
+            if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+            {
+                return new PrestartStartResult(PrestartRoomStatus.LobbyClosed);
+            }
+
+            var result = MultiplayerPrestartRules.Begin(room, userId);
+            if (result.Status != PrestartRoomStatus.Success)
+            {
+                return new PrestartStartResult(result.Status);
+            }
+
+            var invitationId = validateInvitation(room);
+            if (invitationId is null)
+            {
+                return new PrestartStartResult(PrestartRoomStatus.InvitationUnavailable);
+            }
+
+            var lease = new PrestartStartLease(roomId, userId, Guid.NewGuid(), invitationId.Value);
+            if (validateInvitation(room) != invitationId)
+            {
+                return new PrestartStartResult(PrestartRoomStatus.InvitationUnavailable);
+            }
+
+            this.startAttempts.Add(roomId, lease.AttemptId);
+            this.prestartRooms[roomId] = result.Room!;
+            return new PrestartStartResult(PrestartRoomStatus.Success, result.Room, lease);
+        }
+    }
+
+    internal PrestartRoomResult FinishCoordinated(PrestartStartLease lease, bool success, Func<bool> closeInvitation)
+    {
+        lock (this.sync)
+        {
+            if (!this.prestartRooms.TryGetValue(lease.RoomId, out var room))
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.NotFound);
+            }
+
+            if (room.Status != MultiplayerRoomStatus.Starting
+                || !string.Equals(room.HostUserId, lease.HostUserId, StringComparison.Ordinal)
+                || !this.startAttempts.TryGetValue(lease.RoomId, out var attempt)
+                || attempt != lease.AttemptId)
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
+            }
+
+            if (success && !closeInvitation())
+            {
+                return new PrestartRoomResult(PrestartRoomStatus.InvitationUnavailable);
+            }
+
+            room = room with { Status = success ? MultiplayerRoomStatus.Started : MultiplayerRoomStatus.WaitingForPlayers };
+            this.prestartRooms[lease.RoomId] = room;
+            this.startAttempts.Remove(lease.RoomId);
+            return new PrestartRoomResult(PrestartRoomStatus.Success, room);
+        }
+    }
+
     public ValueTask<PrestartRoomResult> SelectSeatAsync(
         string roomId,
         string userId,
@@ -140,7 +209,7 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
                 return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.NotHost));
             }
 
-            if (room.Status != MultiplayerRoomStatus.Starting)
+            if (room.Status != MultiplayerRoomStatus.Starting || this.startAttempts.ContainsKey(roomId))
             {
                 return ValueTask.FromResult(new PrestartRoomResult(PrestartRoomStatus.LobbyClosed));
             }

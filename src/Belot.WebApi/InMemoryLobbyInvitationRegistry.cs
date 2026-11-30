@@ -130,6 +130,55 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<PrestartStartResult> BeginMultiplayerStartAsync(
+        InMemoryMultiplayerRoomRepository rooms, string roomId, string userId, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LobbyInvitationRules.EnsureValidTarget(LobbyInvitationMode.Multiplayer, roomId);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.BeginCoordinated(roomId, userId, room =>
+            {
+                var now = this.GetCurrentTime();
+                var key = new TargetKey(LobbyInvitationMode.Multiplayer, roomId);
+                return now < room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime
+                    && this.activeByTarget.TryGetValue(key, out var id)
+                    && this.invitations[id].Record.IsAdmissionOpen(now)
+                    && this.invitations[id].Record.AdmissionExpiresAt == room.CreatedAt + PrestartInvitationPolicy.AdmissionLifetime
+                    && this.invitations[id].Record.ReservationExpiresAt is null
+                    ? id : null;
+            }));
+        }
+    }
+
+    internal Task<PrestartRoomResult> FinishMultiplayerStartAsync(
+        InMemoryMultiplayerRoomRepository rooms, PrestartStartLease lease, bool success, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.FinishCoordinated(lease, success, () =>
+            {
+                var now = this.GetCurrentTime();
+                var key = new TargetKey(LobbyInvitationMode.Multiplayer, lease.RoomId);
+                if (!this.activeByTarget.TryGetValue(key, out var id)
+                    || id != lease.InvitationId
+                    || !this.invitations[id].Record.IsReserved(now)
+                    || this.invitations[id].Record.ReservationExpiresAt is not null
+                    || this.invitations[id].Record.AdmissionClosedAt is not null)
+                {
+                    return false;
+                }
+
+                var invitation = this.invitations[id];
+                invitation.Record = invitation.Record with { AdmissionClosedAt = now };
+                return true;
+            }));
+        }
+    }
+
     public Task<LobbyInvitationResolution> ResolveByLinkTokenAsync(
         string? linkToken,
         CancellationToken cancellationToken = default)

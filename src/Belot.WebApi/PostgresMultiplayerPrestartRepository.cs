@@ -99,7 +99,7 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         await using var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken);
         await using (var command = new NpgsqlCommand(
-            "SELECT host_user_id, status FROM multiplayer_rooms WHERE room_id = @room_id AND room_version = 2 FOR UPDATE;",
+            "SELECT host_user_id, status, prestart_attempt_id FROM multiplayer_rooms WHERE room_id = @room_id AND room_version = 2 FOR UPDATE;",
             connection, transaction))
         {
             command.Parameters.AddWithValue("room_id", roomId);
@@ -114,7 +114,7 @@ internal sealed partial class PostgresMultiplayerRoomRepository
                 return new PrestartRoomResult(PrestartRoomStatus.NotHost);
             }
 
-            if (reader.GetString(1) != nameof(MultiplayerRoomStatus.Starting))
+            if (reader.GetString(1) != nameof(MultiplayerRoomStatus.Starting) || !reader.IsDBNull(2))
             {
                 return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
             }
@@ -188,7 +188,7 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         CancellationToken cancellationToken) =>
         ApplyPrestartMutationAsync(connection, transaction, room, current => MultiplayerPrestartRules.Admit(current, userId), cancellationToken);
 
-    private static async ValueTask<PrestartRoomResult> ApplyPrestartMutationAsync(
+    internal static async ValueTask<PrestartRoomResult> ApplyPrestartMutationAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         PrestartMultiplayerRoom room,
@@ -255,7 +255,7 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         return result;
     }
 
-    private static async ValueTask<PrestartMultiplayerRoom?> ReadPrestartAsync(
+    internal static async ValueTask<PrestartMultiplayerRoom?> ReadPrestartAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction? transaction,
         string roomId,
