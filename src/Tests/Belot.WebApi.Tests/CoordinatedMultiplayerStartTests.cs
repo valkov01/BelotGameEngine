@@ -53,7 +53,8 @@ public sealed class CoordinatedMultiplayerStartTests
             new MultiplayerGameStore(new ConfigurationBuilder().Build()),
             NullLogger<MultiplayerGameService>.Instance,
             realtime,
-            () => coordinator);
+            () => coordinator,
+            () => throw new InvalidOperationException("Completion is not used by this test."));
 
         var missing = await rooms.CreatePrestartAsync("missing-host", 4, Cancellation);
         await PrepareAsync(rooms, missing.RoomId, "missing-host");
@@ -76,6 +77,7 @@ public sealed class CoordinatedMultiplayerStartTests
             NullLogger<MultiplayerGameService>.Instance,
             realtime,
             () => coordinator,
+            () => throw new InvalidOperationException("Completion is not used by this test."),
             _ =>
             {
                 entered.Set();

@@ -79,6 +79,7 @@ public sealed class MultiplayerPrestartRepositoryTests
         await ApplyMigrationAsync(dataSource, "006_invitation_quarantine.sql");
         await ApplyMigrationAsync(dataSource, "007_prestart_start_attempt.sql");
         await ApplyMigrationAsync(dataSource, "008_prestart_terminal_states.sql");
+        await ApplyMigrationAsync(dataSource, "009_multiplayer_completion.sql");
         var first = new PostgresMultiplayerRoomRepository(dataSource);
         var second = new PostgresMultiplayerRoomRepository(dataSource);
         var migrated = await first.FindAsync(legacyRoom.RoomId, Cancellation);
@@ -97,6 +98,19 @@ public sealed class MultiplayerPrestartRepositoryTests
             MultiplayerRoomRepositoryStatus.Success,
             (await first.CompleteStartAsync(legacyRoom.RoomId, "legacy-host", Cancellation)).Status);
         Assert.Null(await first.FindPrestartAsync(legacyRoom.RoomId, Cancellation));
+        var completionClock = new CoordinatedMultiplayerStartTests.Clock();
+        var completionRegistry = new PostgresLobbyInvitationRegistry(
+            dataSource, CoordinatedMultiplayerStartTests.Settings(), completionClock.Read, new SecureLobbyInvitationRandom());
+        var legacyFinished = CoordinatedMultiplayerCompletionTests.FinishedGame((await first.FindAsync(legacyRoom.RoomId, Cancellation))!);
+        Assert.Equal(PrestartRoomStatus.NotFound, await completionRegistry.CompleteAsync(legacyFinished, Cancellation));
+        await CoordinatedMultiplayerCompletionTests.ExerciseAsync(
+            first,
+            first,
+            completionRegistry,
+            completionRegistry,
+            completionRegistry,
+            (host, max) => completionRegistry.CreateMultiplayerAsync(host, max));
+        await ExerciseCompletionRollbackAsync(dataSource, first);
         var closureClock = new CoordinatedMultiplayerStartTests.Clock();
         var closureRegistry = new PostgresLobbyInvitationRegistry(
             dataSource, CoordinatedMultiplayerStartTests.Settings(), closureClock.Read, new SecureLobbyInvitationRandom());
@@ -593,6 +607,50 @@ public sealed class MultiplayerPrestartRepositoryTests
         Assert.Equal(PrestartInvitationStatus.Success, (await registry.CreateMultiplayerAsync("delayed-other", 4)).Status);
     }
 
+    private static async Task ExerciseCompletionRollbackAsync(NpgsqlDataSource dataSource, PostgresMultiplayerRoomRepository rooms)
+    {
+        var clock = new CoordinatedMultiplayerStartTests.Clock();
+        var registry = new PostgresLobbyInvitationRegistry(
+            dataSource, CoordinatedMultiplayerClosureTests.Settings(), clock.Read, new CoordinatedMultiplayerClosureTests.FixedCodeRandom(654321));
+        var created = await registry.CreateMultiplayerAsync("completion-rollback-host", 4);
+        await CoordinatedMultiplayerStartTests.PrepareAsync(rooms, created.Room!.RoomId, "completion-rollback-host");
+        var lease = await registry.BeginAsync(created.Room.RoomId, "completion-rollback-host", Cancellation);
+        Assert.Equal(PrestartRoomStatus.Success, (await registry.FinishAsync(lease.Lease!, true, Cancellation)).Status);
+        var completed = CoordinatedMultiplayerCompletionTests.FinishedGame(
+            MultiplayerPrestartRules.ToGameplayRoom((await rooms.FindPrestartAsync(created.Room.RoomId, Cancellation))!));
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand(
+            """
+            CREATE FUNCTION public.test_reject_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.host_user_id = 'completion-rollback-host' AND NEW.completion_released_at IS NOT NULL
+                THEN RAISE EXCEPTION 'rollback completion test'; END IF;
+                RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER test_reject_completion
+            AFTER UPDATE ON public.multiplayer_rooms DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION public.test_reject_completion();
+            """,
+            connection))
+        {
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(() => registry.CompleteAsync(completed, Cancellation));
+        Assert.NotNull(await registry.FindActiveAsync(LobbyInvitationMode.Multiplayer, created.Room.RoomId));
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        await using (var command = new NpgsqlCommand(
+            "DROP TRIGGER test_reject_completion ON public.multiplayer_rooms; DROP FUNCTION public.test_reject_completion();", connection))
+        {
+            await command.ExecuteNonQueryAsync();
+        }
+
+        Assert.Equal(PrestartRoomStatus.Success, await registry.CompleteAsync(completed, Cancellation));
+        clock.Advance(TimeSpan.FromMinutes(10));
+        await CoordinatedMultiplayerCompletionTests.QuarantineAsync(
+            rooms, registry, registry, registry, clock, (host, max) => registry.CreateMultiplayerAsync(host, max));
+    }
+
     private static async Task ExerciseClosureRollbackAndQuarantineAsync(
         NpgsqlDataSource dataSource, PostgresMultiplayerRoomRepository rooms)
     {
@@ -751,9 +809,9 @@ public sealed class MultiplayerPrestartRepositoryTests
         using var client = factory.CreateClient();
         var store = factory.Services.GetRequiredService<MultiplayerGameStore>();
         var realtime = factory.Services.GetRequiredService<IMultiplayerRealtimePublisher>();
-        var games = new MultiplayerGameService(legacy, repository, store, NullLogger<MultiplayerGameService>.Instance, realtime, () => coordinator);
+        var games = new MultiplayerGameService(legacy, repository, store, NullLogger<MultiplayerGameService>.Instance, realtime, () => coordinator, () => throw new InvalidOperationException());
         var otherStore = new MultiplayerGameStore(new ConfigurationBuilder().Build());
-        var otherGames = new MultiplayerGameService(legacy, other, otherStore, NullLogger<MultiplayerGameService>.Instance, realtime, () => coordinator);
+        var otherGames = new MultiplayerGameService(legacy, other, otherStore, NullLogger<MultiplayerGameService>.Instance, realtime, () => coordinator, () => throw new InvalidOperationException());
 
         var room = (await create("host", 4)).Room!;
         Assert.Equal(PrestartRoomStatus.NotEnoughPlayers, (await repository.BeginPrestartAsync(room.RoomId, "host", Cancellation)).Status);

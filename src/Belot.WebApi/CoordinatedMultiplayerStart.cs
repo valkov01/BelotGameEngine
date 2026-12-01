@@ -21,3 +21,11 @@ internal sealed class InMemoryCoordinatedMultiplayerClosure(
     public Task<int> ExpireAsync(int maximumRooms, CancellationToken cancellationToken) =>
         invitations.ExpireMultiplayerAsync(rooms, maximumRooms, cancellationToken);
 }
+
+internal sealed class InMemoryCoordinatedMultiplayerCompletion(
+    InMemoryLobbyInvitationRegistry invitations,
+    InMemoryMultiplayerRoomRepository rooms) : ICoordinatedMultiplayerCompletion
+{
+    public Task<PrestartRoomStatus> CompleteAsync(ActiveMultiplayerGame game, CancellationToken cancellationToken) =>
+        invitations.CompleteMultiplayerAsync(rooms, game, cancellationToken);
+}

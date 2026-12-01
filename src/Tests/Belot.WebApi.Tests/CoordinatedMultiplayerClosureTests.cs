@@ -200,16 +200,17 @@ public sealed class CoordinatedMultiplayerClosureTests
         Assert.Equal(original.Invitation.Code, (await registry.CreateMultiplayerAsync(rooms, "last", 4)).Invitation!.Code);
     }
 
-    internal sealed class FixedCodeRandom : ILobbyInvitationRandom
+    internal sealed class FixedCodeRandom(int code = 123456) : ILobbyInvitationRandom
     {
         private int sequence;
 
-        public int NextInt32(int exclusiveMax) => 123456;
+        public int NextInt32(int exclusiveMax) => code;
 
         public void Fill(Span<byte> buffer)
         {
             buffer.Clear();
             BinaryPrimitives.WriteInt32LittleEndian(buffer, Interlocked.Increment(ref this.sequence));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer[4..], code);
         }
     }
 }

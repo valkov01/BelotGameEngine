@@ -6,6 +6,7 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
 {
     private readonly Dictionary<string, PrestartMultiplayerRoom> prestartRooms = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Guid> startAttempts = new(StringComparer.Ordinal);
+    private readonly HashSet<string> completedRooms = new(StringComparer.Ordinal);
 
     public ValueTask<PrestartMultiplayerRoom> CreatePrestartAsync(
         string hostUserId,
@@ -118,6 +119,35 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
             }
 
             return due.Length;
+        }
+    }
+
+    internal PrestartRoomStatus CompleteCoordinated(string roomId, Func<bool> release)
+    {
+        lock (this.sync)
+        {
+            if (!this.prestartRooms.TryGetValue(roomId, out var room))
+            {
+                return PrestartRoomStatus.NotFound;
+            }
+
+            if (room.Status != MultiplayerRoomStatus.Started)
+            {
+                return PrestartRoomStatus.LobbyClosed;
+            }
+
+            if (this.completedRooms.Contains(roomId))
+            {
+                return PrestartRoomStatus.Success;
+            }
+
+            if (!release())
+            {
+                return PrestartRoomStatus.InvitationUnavailable;
+            }
+
+            this.completedRooms.Add(roomId);
+            return PrestartRoomStatus.Success;
         }
     }
 

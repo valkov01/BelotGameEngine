@@ -171,9 +171,10 @@ memory; when either connection string is configured, it uses the PostgreSQL regi
 `NpgsqlDataSource` as Multiplayer. PostgreSQL deployments must have migration
 [`003_lobby_invitations.sql`](./Migrations/003_lobby_invitations.sql) applied manually to that
 database, after the `anon` and `authenticated` roles exist. Apply
-[`006_invitation_quarantine.sql`](./Migrations/006_invitation_quarantine.sql) and
-[`007_prestart_start_attempt.sql`](./Migrations/007_prestart_start_attempt.sql) and
-[`008_prestart_terminal_states.sql`](./Migrations/008_prestart_terminal_states.sql) before deploying
+[`006_invitation_quarantine.sql`](./Migrations/006_invitation_quarantine.sql),
+[`007_prestart_start_attempt.sql`](./Migrations/007_prestart_start_attempt.sql),
+[`008_prestart_terminal_states.sql`](./Migrations/008_prestart_terminal_states.sql) and
+[`009_multiplayer_completion.sql`](./Migrations/009_multiplayer_completion.sql) before deploying
 this version as well. The application does not run or apply migrations automatically.
 All registry writers sharing a database must run a version that honors this migration's per-row
 quarantine before coordinated invitations are used; older writers do not enforce it.
@@ -231,7 +232,11 @@ may restore `WaitingForPlayers`. The code stays reserved during gameplay. An int
 not reopened automatically. Internal host cancellation and bounded explicit expiration cleanup close
 only waiting version-2 lobbies and release their invitations with the 10-minute quarantine starting
 at release. Cleanup has no background worker; starting and started lobbies are never expired by it.
-Active-game cancellation and completion release remain unimplemented.
+When the engine finishes a version-2 match, reservation release and its idempotency marker are
+coordinated under the same lock order. A failed release is logged and retried on subsequent
+authenticated game requests; accepted actions and final snapshots remain available, and unresolved
+games are not evicted. There is no background retry or persistence of the in-memory match across
+process restarts. Active-game cancellation remains unimplemented.
 
 ### Example requests
 

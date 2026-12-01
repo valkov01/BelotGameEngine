@@ -177,6 +177,38 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<PrestartRoomStatus> CompleteMultiplayerAsync(
+        InMemoryMultiplayerRoomRepository rooms, ActiveMultiplayerGame game, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(game);
+        if (!game.RequiresCompletionRelease || !game.Match.IsFinished || game.Match.IsStopped)
+        {
+            return Task.FromResult(PrestartRoomStatus.LobbyClosed);
+        }
+
+        var roomId = game.GameId;
+        LobbyInvitationRules.EnsureValidTarget(LobbyInvitationMode.Multiplayer, roomId);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.CompleteCoordinated(roomId, () =>
+            {
+                var target = new TargetKey(LobbyInvitationMode.Multiplayer, roomId);
+                var now = this.GetCurrentTime();
+                if (!this.activeByTarget.TryGetValue(target, out var id)
+                    || !this.invitations[id].Record.IsReserved(now)
+                    || this.invitations[id].Record.ReservationExpiresAt is not null
+                    || this.invitations[id].Record.AdmissionClosedAt is null)
+                {
+                    return false;
+                }
+
+                this.Release(this.invitations[id], now, LobbyInvitationReleaseReason.Completed);
+                return true;
+            }));
+        }
+    }
+
     private void ReleaseMultiplayer(string roomId, DateTimeOffset now, LobbyInvitationReleaseReason reason)
     {
         var target = new TargetKey(LobbyInvitationMode.Multiplayer, roomId);

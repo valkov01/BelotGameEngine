@@ -7,7 +7,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>PostgreSQL-backed invitation registry; all lifecycle writes serialize on one transaction-scoped lock.</summary>
-internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry, ICoordinatedMultiplayerStart, ICoordinatedMultiplayerClosure
+internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry, ICoordinatedMultiplayerStart, ICoordinatedMultiplayerClosure, ICoordinatedMultiplayerCompletion
 {
     private const long AdvisoryLockKey = 0x4C495652;
 
@@ -396,6 +396,69 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             throw new InvalidOperationException("The locked waiting lobby could not be closed.");
         }
     }
+
+    public Task<PrestartRoomStatus> CompleteAsync(ActiveMultiplayerGame game, CancellationToken cancellationToken) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(game);
+            if (!game.RequiresCompletionRelease || !game.Match.IsFinished || game.Match.IsStopped)
+            {
+                return PrestartRoomStatus.LobbyClosed;
+            }
+
+            var roomId = game.GameId;
+            LobbyInvitationRules.EnsureValidTarget(LobbyInvitationMode.Multiplayer, roomId);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            await using (var command = new NpgsqlCommand(
+                "SELECT status, completion_released_at FROM multiplayer_rooms WHERE room_id = @room_id AND room_version = 2 FOR UPDATE;",
+                session.Connection, session.Transaction))
+            {
+                command.Parameters.AddWithValue("room_id", roomId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken))
+                {
+                    return PrestartRoomStatus.NotFound;
+                }
+
+                if (reader.GetString(0) != nameof(MultiplayerRoomStatus.Started))
+                {
+                    return PrestartRoomStatus.LobbyClosed;
+                }
+
+                if (!reader.IsDBNull(1))
+                {
+                    return PrestartRoomStatus.Success;
+                }
+            }
+
+            var now = this.GetCurrentTime();
+            await using (var release = new NpgsqlCommand(
+                """
+                UPDATE public.lobby_invitations SET released_at = @now, release_reason = 'Completed'
+                WHERE mode = 'Multiplayer' AND target_id = @room_id AND released_at IS NULL
+                    AND reservation_expires_at IS NULL AND admission_closed_at IS NOT NULL;
+                """, session.Connection, session.Transaction))
+            {
+                release.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+                release.Parameters.AddWithValue("room_id", roomId);
+                if (await release.ExecuteNonQueryAsync(cancellationToken) != 1)
+                {
+                    return PrestartRoomStatus.InvitationUnavailable;
+                }
+            }
+
+            await using (var marker = new NpgsqlCommand(
+                "UPDATE multiplayer_rooms SET completion_released_at = @now WHERE room_id = @room_id;",
+                session.Connection, session.Transaction))
+            {
+                marker.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+                marker.Parameters.AddWithValue("room_id", roomId);
+                await marker.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await session.Transaction.CommitAsync(cancellationToken);
+            return PrestartRoomStatus.Success;
+        });
 
     public Task<PrestartRoomResult> FinishAsync(PrestartStartLease lease, bool success, CancellationToken cancellationToken) =>
         ExecuteWithoutDatabaseDetailsAsync(async () =>

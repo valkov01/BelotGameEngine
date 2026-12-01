@@ -190,6 +190,17 @@ builder.Services.AddSingleton<Func<ICoordinatedMultiplayerClosure>>(services => 
         _ => throw new InvalidOperationException("The invitation provider does not support coordinated multiplayer closure."),
     };
 });
+builder.Services.AddSingleton<Func<ICoordinatedMultiplayerCompletion>>(services => () =>
+{
+    var invitations = services.GetRequiredService<ILobbyInvitationRegistry>();
+    return invitations switch
+    {
+        InMemoryLobbyInvitationRegistry memory => new InMemoryCoordinatedMultiplayerCompletion(
+            memory, services.GetRequiredService<InMemoryMultiplayerRoomRepository>()),
+        PostgresLobbyInvitationRegistry postgres => postgres,
+        _ => throw new InvalidOperationException("The invitation provider does not support coordinated multiplayer completion."),
+    };
+});
 builder.Services.AddSingleton<MultiplayerRoomService>();
 builder.Services.AddSingleton<IRoomMembershipService>(services => services.GetRequiredService<MultiplayerRoomService>());
 builder.Services.AddSingleton<ISeatAssignmentService>(services => services.GetRequiredService<MultiplayerRoomService>());

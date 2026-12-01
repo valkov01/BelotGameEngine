@@ -202,7 +202,7 @@ internal sealed class MultiplayerGameStore : IMultiplayerGameRevisionProvider
             foreach (var (gameId, game) in this.games)
             {
                 var completedAt = game.CompletedAtUnixMilliseconds;
-                if (completedAt > 0
+                if (completedAt > 0 && !game.CompletionReleasePending
                     && nowMilliseconds - completedAt >= this.completedRetention.TotalMilliseconds)
                 {
                     ((ICollection<KeyValuePair<string, ActiveMultiplayerGame>>)this.games)
@@ -247,9 +247,17 @@ internal sealed class ActiveMultiplayerGame
 
     public IdempotencyRecord? InitialAutomation { get; set; }
 
+    public bool RequiresCompletionRelease { get; set; }
+
     private long completedAtUnixMilliseconds;
 
+    private int completionReleased;
+
+    public bool CompletionReleasePending => this.RequiresCompletionRelease && Volatile.Read(ref this.completionReleased) == 0;
+
     public long CompletedAtUnixMilliseconds => Interlocked.Read(ref this.completedAtUnixMilliseconds);
+
+    public void MarkCompletionReleased() => Volatile.Write(ref this.completionReleased, 1);
 
     public void MarkCompleted() =>
         Interlocked.CompareExchange(
@@ -292,6 +300,8 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
 
     private readonly Func<ICoordinatedMultiplayerStart> coordinatedStart;
 
+    private readonly Func<ICoordinatedMultiplayerCompletion> coordinatedCompletion;
+
     private readonly Func<MultiplayerRoom, ActiveMultiplayerGame> createGame;
 
     private readonly SemaphoreSlim startGate = new(1, 1);
@@ -303,6 +313,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         ILogger<MultiplayerGameService> logger,
         IMultiplayerRealtimePublisher realtime,
         Func<ICoordinatedMultiplayerStart> coordinatedStart,
+        Func<ICoordinatedMultiplayerCompletion> coordinatedCompletion,
         Func<MultiplayerRoom, ActiveMultiplayerGame>? createGame = null)
     {
         this.rooms = rooms;
@@ -311,6 +322,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         this.logger = logger;
         this.realtime = realtime;
         this.coordinatedStart = coordinatedStart;
+        this.coordinatedCompletion = coordinatedCompletion;
         this.createGame = createGame ?? CreateGame;
     }
 
@@ -369,6 +381,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
             try
             {
                 active = this.createGame(MultiplayerPrestartRules.ToGameplayRoom(begin.Room));
+                active.RequiresCompletionRelease = true;
                 added = this.games.TryAdd(active);
                 if (!added)
                 {
@@ -557,6 +570,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         await game.Gate.WaitAsync(cancellationToken);
         try
         {
+            await this.TryReleaseCompletionAsync(game);
             var membership = access.Membership!;
             var state = ApiMapper.ToState(game.GameId, game.Bots, game.Match.GetView(membership.Seat));
             var cursor = this.realtime.GetGameCursor(game.GameId, game.Revision);
@@ -614,6 +628,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         await game.Gate.WaitAsync(cancellationToken);
         try
         {
+            await this.TryReleaseCompletionAsync(game);
             var userId = access.UserId
                 ?? throw new InvalidOperationException("An authorized multiplayer member has no authenticated user ID.");
             var membership = access.Membership!;
@@ -758,6 +773,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         await game.Gate.WaitAsync(cancellationToken);
         try
         {
+            await this.TryReleaseCompletionAsync(game);
             var pending = game.InitialAutomation?.AutomationPending == true
                 ? game.InitialAutomation
                 : game.IdempotencyRecords.Values.FirstOrDefault(record => record.AutomationPending);
@@ -841,6 +857,11 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
                     Error: "The human action was accepted, but an automatic player's action was rejected. Retry the same idempotency key to continue.");
             }
 
+            if (match.IsFinished)
+            {
+                game.MarkCompleted();
+            }
+
             var botAfter = match.GetView(botSeat);
             events.AddRange(GameEventProjector.Project(
                 botBefore,
@@ -858,6 +879,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         if (match.IsFinished)
         {
             game.MarkCompleted();
+            await this.TryReleaseCompletionAsync(game);
         }
 
         record.Response = CreateActionResponse(game, submittingSeat, events);
@@ -875,6 +897,35 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         return new MultiplayerGameServiceResult(
             MultiplayerGameServiceStatus.Success,
             ActionResponse: record.Response);
+    }
+
+    private async Task TryReleaseCompletionAsync(ActiveMultiplayerGame game)
+    {
+        if (!game.Match.IsFinished || game.Match.IsStopped || !game.CompletionReleasePending)
+        {
+            return;
+        }
+
+        try
+        {
+            var status = await this.coordinatedCompletion().CompleteAsync(game, CancellationToken.None);
+            if (status == PrestartRoomStatus.Success)
+            {
+                game.MarkCompletionReleased();
+            }
+            else
+            {
+                this.logger.LogError("Completed multiplayer reservation release failed with status {Status} for game {GameId}.", status, game.GameId);
+            }
+        }
+        catch (LobbyInvitationStorageException exception)
+        {
+            this.logger.LogError(exception, "Completed multiplayer reservation release failed for game {GameId}; it will be retried.", game.GameId);
+        }
+        catch (LobbyInvitationConfigurationException exception)
+        {
+            this.logger.LogError(exception, "Completed multiplayer reservation release is not configured for game {GameId}; it will be retried.", game.GameId);
+        }
     }
 
     private async Task PublishEventsSafelyAsync(

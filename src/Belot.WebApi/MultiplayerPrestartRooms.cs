@@ -58,6 +58,11 @@ internal interface ICoordinatedMultiplayerClosure
     Task<int> ExpireAsync(int maximumRooms, CancellationToken cancellationToken);
 }
 
+internal interface ICoordinatedMultiplayerCompletion
+{
+    Task<PrestartRoomStatus> CompleteAsync(ActiveMultiplayerGame game, CancellationToken cancellationToken);
+}
+
 internal static class PrestartClosurePolicy
 {
     public const int MaximumBatchSize = 1000;
