@@ -50,6 +50,17 @@ internal sealed record TeamMatchCompensationIdentity(
     public override string ToString() => nameof(TeamMatchCompensationIdentity);
 }
 
+internal enum TeamMatchCompensationState
+{
+    InFlight,
+    FailedRetryable,
+    Compensating,
+}
+
+internal sealed record TeamMatchCompensationEntry(
+    TeamMatchCompensationIdentity Identity,
+    TeamMatchCompensationState State);
+
 internal sealed record TeamMatchCompensationRetryResult(
     int Processed,
     int Released,
@@ -131,9 +142,12 @@ internal sealed class TeamMatchCoordinatedCreationService(
                     }
                     catch
                     {
+                        postgres.FailTeamMatchPublication(
+                            candidate,
+                            issued.Invitation!.InvitationId);
                         await postgres.CompensateTeamMatchAsync(
                             candidate,
-                            issued.Invitation!.InvitationId,
+                            issued.Invitation.InvitationId,
                             CancellationToken.None);
                         throw;
                     }

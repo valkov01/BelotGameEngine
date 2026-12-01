@@ -20,8 +20,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     private readonly Func<NpgsqlTransaction, CancellationToken, Task>? commit;
     private readonly Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate;
     private readonly object compensationGate = new();
-    private readonly Dictionary<Guid, TeamMatchCompensationIdentity> pendingCompensations = new();
-    private readonly HashSet<Guid> compensationsInProgress = new();
+    private readonly Dictionary<Guid, TeamMatchCompensationEntry> pendingCompensations = new();
 
     public PostgresLobbyInvitationRegistry(
         NpgsqlDataSource dataSource,
@@ -231,14 +230,16 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 LobbyInvitationMode.TeamMatch,
                 candidate.MatchId,
                 candidate.OwnerGeneration);
-            var session = await this.OpenLockedSessionAsync(cancellationToken);
-            LobbyInvitationIssueResult issued;
+            LockedSession? session = await this.OpenLockedSessionAsync(cancellationToken);
+            LobbyInvitationIssueResult? issued = null;
             try
             {
                 var now = this.GetCurrentTime();
                 var request = TeamMatchInvitationPolicy.Request(candidate, now);
                 if (request is null)
                 {
+                    await session.DisposeAsync();
+                    session = null;
                     return LobbyInvitationIssueResult.Failure(
                         LobbyInvitationIssueStatus.AdmissionClosed);
                 }
@@ -251,11 +252,15 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     cancellationToken);
                 if (!issued.IsIssued)
                 {
+                    await session.DisposeAsync();
+                    session = null;
                     return issued;
                 }
 
                 if (this.GetCurrentTime() >= candidate.WaitingDeadlineAt)
                 {
+                    await session.DisposeAsync();
+                    session = null;
                     return LobbyInvitationIssueResult.Failure(
                         LobbyInvitationIssueStatus.AdmissionClosed);
                 }
@@ -277,21 +282,37 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 }
                 catch (Exception commitFailure)
                 {
-                    var invitationId = issued.Invitation!.InvitationId;
-                    await session.DisposeAsync();
-                    session = null!;
+                    var identity = CreateCompensationIdentity(
+                        candidate,
+                        issued.Invitation!.InvitationId);
+                    this.MarkCompensationFailed(identity);
+                    Exception? disposalFailure = null;
+                    try
+                    {
+                        await session.DisposeAsync();
+                    }
+                    catch (Exception failure)
+                    {
+                        disposalFailure = failure;
+                    }
+
+                    session = null;
                     try
                     {
                         await this.CompensateTeamMatchAsync(
                             candidate,
-                            invitationId,
+                            identity.InvitationId,
                             CancellationToken.None);
                     }
                     catch (Exception compensationFailure)
                     {
                         throw new LobbyInvitationStorageException(
                             "The Team Match invitation commit outcome could not be safely compensated.",
-                            compensationFailure);
+                            disposalFailure is null
+                                ? compensationFailure
+                                : new AggregateException(
+                                    disposalFailure,
+                                    compensationFailure));
                     }
 
                     ExceptionDispatchInfo.Capture(commitFailure).Throw();
@@ -300,25 +321,40 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
                 if (this.GetCurrentTime() >= candidate.WaitingDeadlineAt)
                 {
-                    var invitationId = issued.Invitation!.InvitationId;
+                    var identity = CreateCompensationIdentity(
+                        candidate,
+                        issued.Invitation!.InvitationId);
+                    this.MarkCompensationFailed(identity);
                     await session.DisposeAsync();
-                    session = null!;
+                    session = null;
                     await this.CompensateTeamMatchAsync(
                         candidate,
-                        invitationId,
+                        identity.InvitationId,
                         CancellationToken.None);
                     return LobbyInvitationIssueResult.Failure(
                         LobbyInvitationIssueStatus.AdmissionClosed);
                 }
 
+                await session.DisposeAsync();
+                session = null;
                 return issued;
             }
-            finally
+            catch
             {
                 if (session is not null)
                 {
+                    if (issued?.IsIssued == true)
+                    {
+                        this.MarkCompensationFailed(
+                            CreateCompensationIdentity(
+                                candidate,
+                                issued.Invitation!.InvitationId));
+                    }
+
                     await session.DisposeAsync();
                 }
+
+                throw;
             }
         });
 
@@ -331,6 +367,15 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         return this.CompensateTeamMatchAsync(
             CreateCompensationIdentity(candidate, invitationId),
             cancellationToken);
+    }
+
+    internal bool FailTeamMatchPublication(
+        TeamMatchCreationCandidate candidate,
+        Guid invitationId)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        return this.MarkCompensationFailed(
+            CreateCompensationIdentity(candidate, invitationId));
     }
 
     internal TeamMatchLobbyDto PublishTeamMatch(
@@ -349,8 +394,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             if (!this.pendingCompensations.TryGetValue(
                     identity.InvitationId,
                     out var pending)
-                || pending != identity
-                || this.compensationsInProgress.Contains(identity.InvitationId))
+                || pending.Identity != identity
+                || pending.State != TeamMatchCompensationState.InFlight)
             {
                 throw new InvalidOperationException(
                     "The Team Match invitation is not available for publication.");
@@ -373,25 +418,26 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             throw new ArgumentOutOfRangeException(nameof(maximum));
         }
 
-        TeamMatchCompensationIdentity[] pending;
+        TeamMatchCompensationEntry[] pending;
         lock (this.compensationGate)
         {
             pending = this.pendingCompensations.Values
+                .Where(entry =>
+                    entry.State == TeamMatchCompensationState.FailedRetryable)
                 .Take(maximum)
                 .ToArray();
         }
 
         var released = 0;
         var failures = new List<Exception>();
-        foreach (var identity in pending)
+        foreach (var entry in pending)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 if (await this.CompensateTeamMatchAsync(
-                    identity,
-                    cancellationToken,
-                    requirePending: true))
+                    entry.Identity,
+                    cancellationToken))
                 {
                     released++;
                 }
@@ -431,12 +477,13 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
     private async Task<bool> CompensateTeamMatchAsync(
         TeamMatchCompensationIdentity identity,
-        CancellationToken cancellationToken,
-        bool requirePending = false)
+        CancellationToken cancellationToken)
     {
-        var ownsPending = this.BeginCompensation(
-            identity,
-            requirePending);
+        if (!this.BeginCompensation(identity))
+        {
+            return false;
+        }
+
         try
         {
             if (this.beforeCompensate is not null)
@@ -450,7 +497,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             this.FinishCompensation(
                 identity,
                 remove: true,
-                ownsPending);
+                ownsPending: true);
             return released;
         }
         catch
@@ -458,7 +505,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             this.FinishCompensation(
                 identity,
                 remove: false,
-                ownsPending);
+                ownsPending: true);
             throw;
         }
     }
@@ -520,7 +567,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 identity.InvitationId,
                 out var pending))
             {
-                return pending == identity;
+                return pending.Identity == identity;
             }
 
             if (this.pendingCompensations.Count >= MaximumPendingCompensations)
@@ -528,39 +575,31 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 return false;
             }
 
-            this.pendingCompensations.Add(identity.InvitationId, identity);
+            this.pendingCompensations.Add(
+                identity.InvitationId,
+                new TeamMatchCompensationEntry(
+                    identity,
+                    TeamMatchCompensationState.InFlight));
             return true;
         }
     }
 
     private bool BeginCompensation(
-        TeamMatchCompensationIdentity identity,
-        bool requirePending)
+        TeamMatchCompensationIdentity identity)
     {
         lock (this.compensationGate)
         {
             if (!this.pendingCompensations.TryGetValue(
                     identity.InvitationId,
                     out var pending)
-                || pending != identity)
+                || pending.Identity != identity
+                || pending.State != TeamMatchCompensationState.FailedRetryable)
             {
-                if (requirePending
-                    || this.pendingCompensations.ContainsKey(
-                        identity.InvitationId))
-                {
-                    throw new InvalidOperationException(
-                        "The pending Team Match invitation identity changed.");
-                }
-
                 return false;
             }
 
-            if (!this.compensationsInProgress.Add(identity.InvitationId))
-            {
-                throw new InvalidOperationException(
-                    "Compensation for this Team Match invitation is already in progress.");
-            }
-
+            this.pendingCompensations[identity.InvitationId] =
+                pending with { State = TeamMatchCompensationState.Compensating };
             return true;
         }
     }
@@ -577,15 +616,50 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
         lock (this.compensationGate)
         {
-            this.compensationsInProgress.Remove(identity.InvitationId);
             if (remove
                 && this.pendingCompensations.TryGetValue(
                     identity.InvitationId,
                     out var pending)
-                && pending == identity)
+                && pending.Identity == identity
+                && pending.State == TeamMatchCompensationState.Compensating)
             {
                 this.pendingCompensations.Remove(identity.InvitationId);
             }
+            else if (this.pendingCompensations.TryGetValue(
+                    identity.InvitationId,
+                    out var retryable)
+                && retryable.Identity == identity
+                && retryable.State == TeamMatchCompensationState.Compensating)
+            {
+                this.pendingCompensations[identity.InvitationId] =
+                    retryable with
+                    {
+                        State = TeamMatchCompensationState.FailedRetryable,
+                    };
+            }
+        }
+    }
+
+    private bool MarkCompensationFailed(
+        TeamMatchCompensationIdentity identity)
+    {
+        lock (this.compensationGate)
+        {
+            if (!this.pendingCompensations.TryGetValue(
+                    identity.InvitationId,
+                    out var pending)
+                || pending.Identity != identity
+                || pending.State != TeamMatchCompensationState.InFlight)
+            {
+                return false;
+            }
+
+            this.pendingCompensations[identity.InvitationId] =
+                pending with
+                {
+                    State = TeamMatchCompensationState.FailedRetryable,
+                };
+            return true;
         }
     }
 
