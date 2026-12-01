@@ -140,7 +140,7 @@ internal sealed partial class TeamMatchLobbyService
                 return ConflictHost("Report another active human participant.");
             }
 
-            var now = DateTimeOffset.UtcNow;
+            var now = this.timeProvider.GetUtcNow();
             if (room.InactivityReports.Any(report =>
                 report.ReporterUserId == userId && report.Table == request.Table
                 && report.Seat == request.Seat && now - report.At < TimeSpan.FromMinutes(1)))
@@ -168,6 +168,7 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var room = this.rooms[matchId];
+            RefreshLifecycleCompletion(room);
             if (room.Game == null)
             {
                 return ConflictHost("Match has not started.");
@@ -241,7 +242,7 @@ internal sealed partial class TeamMatchLobbyService
 
             messages.Add(new TeamMatchRemovalNoticeDto(
                 room.Id, request.Table, request.Seat,
-                "Вие бяхте сменен от организатора на мача.", DateTimeOffset.UtcNow));
+                "Вие бяхте сменен от организатора на мача.", this.timeProvider.GetUtcNow()));
             target.UserId = null;
             target.ReservedUserId = null;
             target.BotProfileId = null;
@@ -313,7 +314,7 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var invite = new TeamMatchReplacementInvitationInternal(
-                NewSecret(24), request.UserId, request.Table, request.Seat, DateTimeOffset.UtcNow);
+                NewSecret(24), request.UserId, request.Table, request.Seat, this.timeProvider.GetUtcNow());
             room.ReplacementInvitations[(request.Table, request.Seat)] = invite;
             target.ReservedUserId = request.UserId;
             // A vacant seat remains paused; a bot seat keeps its bot until acceptance.
@@ -334,10 +335,18 @@ internal sealed partial class TeamMatchLobbyService
         lock (this.gate)
         {
             var list = this.rooms.Values
-                .SelectMany(room => room.PreStartInvitations.Values
+                .SelectMany(room =>
+                {
+                    this.ExpireWaiting(room);
+                    var prestart = room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy
+                        || room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting
+                        ? room.PreStartInvitations.Values
+                        : Enumerable.Empty<TeamMatchReplacementInvitationInternal>();
+                    return prestart
                     .Concat(room.ReplacementInvitations.Values)
                     .Where(invite => invite.UserId == userId)
-                    .Select(invite => PublicInvite(room, invite))).ToArray();
+                    .Select(invite => PublicInvite(room, invite));
+                }).ToArray();
             return new TeamMatchHostResult(
                 TeamMatchLobbyStatus.Success, Invitations: list);
         }
@@ -359,10 +368,22 @@ internal sealed partial class TeamMatchLobbyService
                 return ConflictHost("This invitation cannot be accepted.");
             }
 
+            var isPrestart = room.Game == null;
+            if (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2)
+            {
+                this.ExpireWaiting(room);
+                isPrestart = room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting;
+                if (!isPrestart
+                    && room.LifecycleState != TeamMatchLobbyLifecycleState.Started)
+                {
+                    return ConflictHost("This invitation cannot be accepted in the current lobby state.");
+                }
+            }
+
             // The exact-seat prestart reservation uses the SAME private
             // authenticated inbox/accept endpoint, without requiring a shared
             // general lobby code. It is consumed only by its named recipient.
-            if (room.Game == null)
+            if (isPrestart)
             {
                 var pending = room.PreStartInvitations.FirstOrDefault(pair =>
                     pair.Value.Id == invitationId && pair.Value.UserId == userId);
@@ -466,6 +487,7 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var game = this.rooms[matchId].Game;
+            RefreshLifecycleCompletion(this.rooms[matchId]);
             return game == null
                 ? ConflictHost("Match has not started.")
                 : new TeamMatchHostResult(
@@ -489,6 +511,7 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var room = this.rooms[matchId];
+            RefreshLifecycleCompletion(room);
             if (room.Game == null || room.Actions == null)
             {
                 return ConflictHost("Game has not started.");
@@ -603,6 +626,7 @@ internal sealed partial class TeamMatchLobbyService
                     : ConflictHost($"Action not accepted: {submitted.Status}.");
             }
 
+            RefreshLifecycleCompletion(room);
             this.ScheduleAssignedBots(room, seat.Table);
             this.ScheduleAssignedBots(room, seat.Table == 1 ? 2 : 1);
             var response = this.GetPrivateGame(matchId, userId, afterSequence);
@@ -744,6 +768,7 @@ internal sealed partial class TeamMatchLobbyService
             room.BotAutomationFailures[lease.Table] = 0;
             room.BotAutomationFailed[lease.Table] = false;
             room.BotAutomationRetryAt[lease.Table] = DateTimeOffset.MinValue;
+            RefreshLifecycleCompletion(room);
             this.ScheduleAssignedBots(room, 1);
             this.ScheduleAssignedBots(room, 2);
             return TeamMatchBotCommitResult.Accepted;
@@ -798,6 +823,8 @@ internal sealed partial class TeamMatchLobbyService
         TeamMatchBotDecisionLease lease)
     {
         if (room.Game == null || room.Actions == null || room.Game.IsFinished
+            || room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
+                && room.LifecycleState != TeamMatchLobbyLifecycleState.Started
             || TablePaused(room, lease.Table))
         {
             return false;
@@ -817,9 +844,11 @@ internal sealed partial class TeamMatchLobbyService
     private TeamMatchBotDecisionLease? TryAcquireBotDecision(RoomState room, int table)
     {
         if (room.Game == null || room.Actions == null || room.Game.IsFinished
+            || room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
+                && room.LifecycleState != TeamMatchLobbyLifecycleState.Started
             || TablePaused(room, table) || !room.BotAutomationPending[table]
             || room.BotAutomationLease[table] != null
-            || DateTimeOffset.UtcNow < room.BotAutomationRetryAt[table]
+            || this.timeProvider.GetUtcNow() < room.BotAutomationRetryAt[table]
             || room.BotAutomationFailed[table])
         {
             return null;
@@ -887,6 +916,8 @@ internal sealed partial class TeamMatchLobbyService
     {
         SyncHumanSeats(room, table);
         if (room.Game == null || room.Actions == null || room.Game.IsFinished
+            || room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
+                && room.LifecycleState != TeamMatchLobbyLifecycleState.Started
             || TablePaused(room, table) || room.BotAutomationFailed[table]
             || room.Game.IsAwaitingSharedBoundary(table))
         {
@@ -921,7 +952,7 @@ internal sealed partial class TeamMatchLobbyService
         }
 
         var multiplier = room.BotAutomationFailures[table];
-        room.BotAutomationRetryAt[table] = DateTimeOffset.UtcNow.AddMilliseconds(
+        room.BotAutomationRetryAt[table] = this.timeProvider.GetUtcNow().AddMilliseconds(
             checked(retryDelayMilliseconds * multiplier));
         this.SignalAutomation();
     }

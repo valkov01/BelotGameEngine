@@ -100,10 +100,42 @@ internal enum TeamMatchLobbyStatus
     Conflict,
 }
 
+internal enum TeamMatchLobbyLifecycleVersion
+{
+    Legacy = 1,
+    V2 = 2,
+}
+
+internal enum TeamMatchLobbyLifecycleState
+{
+    Waiting,
+    Starting,
+    Started,
+    Completed,
+    Cancelled,
+    Expired,
+}
+
 internal sealed record TeamMatchLobbyResult(
     TeamMatchLobbyStatus Status,
     TeamMatchLobbyDto? Lobby = null,
     string? InvitationCode = null,
+    string? Error = null);
+
+internal sealed record TeamMatchStartLease(
+    string MatchId,
+    string HostUserId,
+    Guid AttemptId,
+    int ScheduledDeals,
+    bool BarometerEnabled,
+    IReadOnlyList<TeamMatchHumanSeat> HumanSeats)
+{
+    public override string ToString() => nameof(TeamMatchStartLease);
+}
+
+internal sealed record TeamMatchStartBeginResult(
+    TeamMatchLobbyStatus Status,
+    TeamMatchStartLease? Lease = null,
     string? Error = null);
 
 /// <summary>
@@ -119,6 +151,8 @@ internal sealed partial class TeamMatchLobbyService
         PlayerPosition.North, PlayerPosition.West,
     };
 
+    internal static readonly TimeSpan WaitingLifetime = TimeSpan.FromHours(24);
+
     private readonly object gate = new();
 
     private readonly Dictionary<string, RoomState> rooms = new(StringComparer.Ordinal);
@@ -131,27 +165,36 @@ internal sealed partial class TeamMatchLobbyService
 
     private readonly int maximumActiveMatches;
 
+    private readonly TimeProvider timeProvider;
+
+    private readonly TeamMatchLobbyLifecycleVersion lifecycleVersion;
+
     private int automationScanCursor;
 
     private long nextAutomationLease;
 
     internal event Action? AutomationRequested;
 
-    public TeamMatchLobbyService(IConfiguration? configuration = null)
+    public TeamMatchLobbyService(
+        IConfiguration? configuration = null,
+        TimeProvider? timeProvider = null)
         : this(
             configuration,
             (scheduledDeals, barometerEnabled) =>
                 new TeamMatchCoreCoordinator(
                     scheduledDeals,
                     barometerEnabled: barometerEnabled),
-            BotProfiles.Create)
+            BotProfiles.Create,
+            timeProvider)
     {
     }
 
     internal TeamMatchLobbyService(
         IConfiguration? configuration,
         Func<int, bool, TeamMatchCoreCoordinator> createGame,
-        Func<string, IPlayer>? createBot = null)
+        Func<string, IPlayer>? createBot = null,
+        TimeProvider? timeProvider = null,
+        TeamMatchLobbyLifecycleVersion lifecycleVersion = TeamMatchLobbyLifecycleVersion.V2)
     {
         this.publicEventCapacity = Math.Clamp(
             configuration?.GetValue("TeamMatch:PublicEventsPerTable", 512) ?? 512,
@@ -165,6 +208,8 @@ internal sealed partial class TeamMatchLobbyService
             1000);
         this.createGame = createGame ?? throw new ArgumentNullException(nameof(createGame));
         this.createBot = createBot ?? BotProfiles.Create;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.lifecycleVersion = lifecycleVersion;
     }
 
     private sealed class SeatState
@@ -183,6 +228,16 @@ internal sealed partial class TeamMatchLobbyService
     private sealed partial class RoomState
     {
         public required string Id { get; init; }
+
+        public required TeamMatchLobbyLifecycleVersion LifecycleVersion { get; init; }
+
+        public required DateTimeOffset CreatedAt { get; init; }
+
+        public required DateTimeOffset WaitingDeadlineAt { get; init; }
+
+        public TeamMatchLobbyLifecycleState LifecycleState { get; set; }
+
+        public Guid? StartAttemptId { get; set; }
 
         public required string HostId { get; init; }
 
@@ -224,6 +279,7 @@ internal sealed partial class TeamMatchLobbyService
         {
             var id = NewSecret(16);
             var invitationCode = NewSecret(32);
+            var createdAt = this.timeProvider.GetUtcNow();
             var seats = (from table in new[] { 1, 2 }
                          from seat in CompassSeats
                          select new SeatState { Table = table, Position = seat }).ToArray();
@@ -233,6 +289,10 @@ internal sealed partial class TeamMatchLobbyService
             var match = new RoomState
             {
                 Id = id,
+                LifecycleVersion = this.lifecycleVersion,
+                CreatedAt = createdAt,
+                WaitingDeadlineAt = createdAt + WaitingLifetime,
+                LifecycleState = TeamMatchLobbyLifecycleState.Waiting,
                 HostId = callerUserId,
                 Name = TextOrDefault(request.Name, $"Отборен мач #{id[..8]}"),
                 Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(),
@@ -259,6 +319,7 @@ internal sealed partial class TeamMatchLobbyService
                 return new TeamMatchLobbyResult(TeamMatchLobbyStatus.NotFound);
             }
 
+            this.ExpireWaiting(match);
             return IsMember(match, callerUserId)
                 ? new TeamMatchLobbyResult(TeamMatchLobbyStatus.Success, View(match, callerUserId))
                 : new TeamMatchLobbyResult(TeamMatchLobbyStatus.Forbidden);
@@ -285,6 +346,12 @@ internal sealed partial class TeamMatchLobbyService
             if (!CodeMatches(match.InviteCodeHash, request.InvitationCode))
             {
                 return new TeamMatchLobbyResult(TeamMatchLobbyStatus.Forbidden);
+            }
+
+            var lifecycleError = this.PrestartMutationError(match);
+            if (lifecycleError != null)
+            {
+                return Conflict(lifecycleError);
             }
 
             if (match.Game != null)
@@ -331,6 +398,12 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
+            var lifecycleError = this.PrestartMutationError(match);
+            if (lifecycleError != null)
+            {
+                return Conflict(lifecycleError);
+            }
+
             if (match.Game != null)
             {
                 return Conflict("Seats are fixed after match start.");
@@ -373,6 +446,12 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
+            var lifecycleError = this.PrestartMutationError(match);
+            if (lifecycleError != null)
+            {
+                return Conflict(lifecycleError);
+            }
+
             if (match.Game != null)
             {
                 return Conflict("Bot assignment is only allowed before match start.");
@@ -407,6 +486,12 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
+            var lifecycleError = this.PrestartMutationError(match);
+            if (lifecycleError != null)
+            {
+                return Conflict(lifecycleError);
+            }
+
             if (match.Game != null)
             {
                 return Conflict("Reservations are fixed when the match starts.");
@@ -435,7 +520,7 @@ internal sealed partial class TeamMatchLobbyService
                     (request.Table, request.Seat),
                     new TeamMatchReplacementInvitationInternal(
                         NewSecret(24), request.ReservedUserId,
-                        request.Table, request.Seat, DateTimeOffset.UtcNow));
+                        request.Table, request.Seat, this.timeProvider.GetUtcNow()));
             }
 
             return new TeamMatchLobbyResult(TeamMatchLobbyStatus.Success, View(match, callerUserId));
@@ -453,6 +538,12 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
+            var lifecycleError = this.PrestartMutationError(match);
+            if (lifecycleError != null)
+            {
+                return Conflict(lifecycleError);
+            }
+
             if (match.Game != null)
             {
                 return Conflict("Invitations cannot rotate after the match starts.");
@@ -469,43 +560,195 @@ internal sealed partial class TeamMatchLobbyService
     {
         lock (this.gate)
         {
+            if (this.Find(matchId)?.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
+            {
+                return this.StartLegacy(matchId, callerUserId);
+            }
+        }
+
+        var begin = this.BeginStart(matchId, callerUserId);
+        if (begin.Status != TeamMatchLobbyStatus.Success)
+        {
+            return new TeamMatchLobbyResult(begin.Status, Error: begin.Error);
+        }
+
+        var lease = begin.Lease!;
+        try
+        {
+            var game = this.createGame(lease.ScheduledDeals, lease.BarometerEnabled);
+            ConfigureHumanSeats(game, lease.HumanSeats);
+            var actions = new TeamMatchSeatActionBoundary(
+                game,
+                lease.HumanSeats,
+                this.publicEventCapacity);
+            if (!this.CompleteStart(lease, game, actions))
+            {
+                throw new InvalidOperationException("The Team Match start attempt is no longer owned.");
+            }
+
+            lock (this.gate)
+            {
+                var match = this.rooms[matchId];
+                this.ScheduleAssignedBots(match, 1);
+                this.ScheduleAssignedBots(match, 2);
+                return new TeamMatchLobbyResult(
+                    TeamMatchLobbyStatus.Success,
+                    View(match, callerUserId));
+            }
+        }
+        catch
+        {
+            this.RollbackStart(lease);
+            throw;
+        }
+    }
+
+    private TeamMatchLobbyResult StartLegacy(string matchId, string callerUserId)
+    {
+        var result = this.LookupHost(matchId, callerUserId);
+        if (result.Status != TeamMatchLobbyStatus.Success)
+        {
+            return result;
+        }
+
+        var match = this.rooms[matchId];
+        if (match.Game != null)
+        {
+            return Conflict("The match has already started.");
+        }
+
+        if (match.Seats.Any(seat => seat.UserId == null && seat.BotProfileId == null))
+        {
+            return Conflict("All eight seats need a human or a bot before starting.");
+        }
+
+        if (this.rooms.Values.Count(room =>
+                (room.Game != null && !room.Game.IsFinished)
+                || room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
+                    && room.LifecycleState == TeamMatchLobbyLifecycleState.Starting)
+            >= this.maximumActiveMatches)
+        {
+            return Conflict("The server's active Team Match capacity is full. Try again after a match completes.");
+        }
+
+        var game = this.createGame(match.ScheduledDeals, match.BarometerEnabled);
+        var humanSeats = match.Seats
+            .Where(seat => seat.UserId != null)
+            .Select(seat => new TeamMatchHumanSeat(
+                seat.Table, seat.Position, seat.UserId!))
+            .ToArray();
+        match.Actions = new TeamMatchSeatActionBoundary(
+            game,
+            humanSeats,
+            this.publicEventCapacity);
+        match.Game = game;
+        this.ScheduleAssignedBots(match, 1);
+        this.ScheduleAssignedBots(match, 2);
+        return new TeamMatchLobbyResult(
+            TeamMatchLobbyStatus.Success,
+            View(match, callerUserId));
+    }
+
+    internal TeamMatchStartBeginResult BeginStart(string matchId, string callerUserId)
+    {
+        lock (this.gate)
+        {
             var result = this.LookupHost(matchId, callerUserId);
             if (result.Status != TeamMatchLobbyStatus.Success)
             {
-                return result;
+                return new TeamMatchStartBeginResult(result.Status, Error: result.Error);
             }
 
             var match = this.rooms[matchId];
-            if (match.Game != null)
+            if (match.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
             {
-                return Conflict("The match has already started.");
+                return new TeamMatchStartBeginResult(
+                    TeamMatchLobbyStatus.Conflict,
+                    Error: "Legacy Team Match lobbies must use the legacy start path.");
+            }
+
+            var lifecycleError = this.PrestartMutationError(match);
+            if (lifecycleError != null)
+            {
+                return new TeamMatchStartBeginResult(
+                    TeamMatchLobbyStatus.Conflict,
+                    Error: lifecycleError);
             }
 
             if (match.Seats.Any(seat => seat.UserId == null && seat.BotProfileId == null))
             {
-                return Conflict("All eight seats need a human or a bot before starting.");
+                return new TeamMatchStartBeginResult(
+                    TeamMatchLobbyStatus.Conflict,
+                    Error: "All eight seats need a human or a bot before starting.");
             }
 
             if (this.rooms.Values.Count(room =>
-                    room.Game != null && !room.Game.IsFinished)
+                    (room.Game != null && !room.Game.IsFinished)
+                    || room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
+                        && room.LifecycleState == TeamMatchLobbyLifecycleState.Starting)
                 >= this.maximumActiveMatches)
             {
-                return Conflict("The server's active Team Match capacity is full. Try again after a match completes.");
+                return new TeamMatchStartBeginResult(
+                    TeamMatchLobbyStatus.Conflict,
+                    Error: "The server's active Team Match capacity is full. Try again after a match completes.");
             }
 
-            // No public game routes are exposed in A10.3. This prepares the
-            // authoritative match and locks the lobby roster for A10.4/A10.5.
-            var game = this.createGame(match.ScheduledDeals, match.BarometerEnabled);
-            var humanSeats = match.Seats
+            var attempt = new TeamMatchStartLease(
+                match.Id,
+                callerUserId,
+                Guid.NewGuid(),
+                match.ScheduledDeals,
+                match.BarometerEnabled,
+                match.Seats
                 .Where(seat => seat.UserId != null)
                 .Select(seat => new TeamMatchHumanSeat(
                     seat.Table, seat.Position, seat.UserId!))
-                .ToArray();
-            match.Actions = new TeamMatchSeatActionBoundary(game, humanSeats, this.publicEventCapacity);
+                .ToArray());
+            match.StartAttemptId = attempt.AttemptId;
+            match.LifecycleState = TeamMatchLobbyLifecycleState.Starting;
+            return new TeamMatchStartBeginResult(TeamMatchLobbyStatus.Success, attempt);
+        }
+    }
+
+    internal bool CompleteStart(
+        TeamMatchStartLease lease,
+        TeamMatchCoreCoordinator game,
+        TeamMatchSeatActionBoundary actions)
+    {
+        lock (this.gate)
+        {
+            var match = this.Find(lease.MatchId);
+            if (match == null || !OwnsStartAttempt(match, lease))
+            {
+                return false;
+            }
+
             match.Game = game;
-            this.ScheduleAssignedBots(match, 1);
-            this.ScheduleAssignedBots(match, 2);
-            return new TeamMatchLobbyResult(TeamMatchLobbyStatus.Success, View(match, callerUserId));
+            match.Actions = actions;
+            match.StartAttemptId = null;
+            match.LifecycleState = TeamMatchLobbyLifecycleState.Started;
+            return true;
+        }
+    }
+
+    internal bool RollbackStart(TeamMatchStartLease lease)
+    {
+        lock (this.gate)
+        {
+            var match = this.Find(lease.MatchId);
+            if (match == null || !OwnsStartAttempt(match, lease))
+            {
+                return false;
+            }
+
+            match.Game = null;
+            match.Actions = null;
+            match.StartAttemptId = null;
+            match.LifecycleState = TeamMatchLobbyLifecycleState.Waiting;
+            match.BotAutomationPending[1] = false;
+            match.BotAutomationPending[2] = false;
+            this.ExpireWaiting(match);
+            return true;
         }
     }
 
@@ -529,7 +772,59 @@ internal sealed partial class TeamMatchLobbyService
     {
         lock (this.gate)
         {
-            return this.Find(matchId)?.Game;
+            var match = this.Find(matchId);
+            if (match != null)
+            {
+                RefreshLifecycleCompletion(match);
+            }
+
+            return match?.Game;
+        }
+    }
+
+    internal TeamMatchLobbyLifecycleState? GetLifecycleStateForAudit(string matchId)
+    {
+        lock (this.gate)
+        {
+            var match = this.Find(matchId);
+            if (match == null)
+            {
+                return null;
+            }
+
+            this.ExpireWaiting(match);
+            RefreshLifecycleCompletion(match);
+            return match.LifecycleState;
+        }
+    }
+
+    internal TeamMatchLobbyResult CancelForLifecycle(string matchId, string callerUserId)
+    {
+        lock (this.gate)
+        {
+            var host = this.LookupHost(matchId, callerUserId);
+            if (host.Status != TeamMatchLobbyStatus.Success)
+            {
+                return host;
+            }
+
+            var match = this.rooms[matchId];
+            if (match.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
+            {
+                return Conflict("Lifecycle cancellation is not available for legacy lobbies.");
+            }
+
+            var lifecycleError = this.PrestartMutationError(match);
+            if (lifecycleError != null)
+            {
+                return Conflict(lifecycleError);
+            }
+
+            match.LifecycleState = TeamMatchLobbyLifecycleState.Cancelled;
+            match.StartAttemptId = null;
+            return new TeamMatchLobbyResult(
+                TeamMatchLobbyStatus.Success,
+                View(match, callerUserId));
         }
     }
 
@@ -598,6 +893,79 @@ internal sealed partial class TeamMatchLobbyService
             room.Game != null,
             new TeamMatchSeatAddress(yours.Table, yours.Position),
             seats);
+    }
+
+    private string? PrestartMutationError(RoomState room)
+    {
+        if (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
+        {
+            return null;
+        }
+
+        this.ExpireWaiting(room);
+        return room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting
+            ? null
+            : room.LifecycleState switch
+            {
+                TeamMatchLobbyLifecycleState.Starting =>
+                    "A start is already in progress for this lobby.",
+                TeamMatchLobbyLifecycleState.Expired =>
+                    "This lobby's waiting period has expired.",
+                TeamMatchLobbyLifecycleState.Cancelled =>
+                    "This lobby has been cancelled.",
+                _ => "The lobby has already started.",
+            };
+    }
+
+    private bool ExpireWaiting(RoomState room)
+    {
+        if (room.LifecycleVersion != TeamMatchLobbyLifecycleVersion.V2
+            || room.LifecycleState != TeamMatchLobbyLifecycleState.Waiting
+            || this.timeProvider.GetUtcNow() < room.WaitingDeadlineAt)
+        {
+            return false;
+        }
+
+        room.LifecycleState = TeamMatchLobbyLifecycleState.Expired;
+        return true;
+    }
+
+    private static void RefreshLifecycleCompletion(RoomState room)
+    {
+        if (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
+            && room.LifecycleState == TeamMatchLobbyLifecycleState.Started
+            && room.Game?.IsFinished == true)
+        {
+            room.LifecycleState = TeamMatchLobbyLifecycleState.Completed;
+        }
+    }
+
+    private static bool OwnsStartAttempt(RoomState room, TeamMatchStartLease lease) =>
+        room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
+        && room.LifecycleState == TeamMatchLobbyLifecycleState.Starting
+        && room.StartAttemptId == lease.AttemptId
+        && string.Equals(room.HostId, lease.HostUserId, StringComparison.Ordinal);
+
+    private static void ConfigureHumanSeats(
+        TeamMatchCoreCoordinator game,
+        IReadOnlyList<TeamMatchHumanSeat> humanSeats)
+    {
+        var tableOne = PlayerPosition.Unknown;
+        var tableTwo = PlayerPosition.Unknown;
+        foreach (var seat in humanSeats)
+        {
+            if (seat.Table == 1)
+            {
+                tableOne |= seat.Seat;
+            }
+            else
+            {
+                tableTwo |= seat.Seat;
+            }
+        }
+
+        game.SetHumanSeats(1, tableOne);
+        game.SetHumanSeats(2, tableTwo);
     }
 
     private static bool ValidSeat(int table, PlayerPosition compass) =>
