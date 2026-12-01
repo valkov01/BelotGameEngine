@@ -25,7 +25,7 @@ public sealed class TeamMatchLifecycleTests
         var rooms = CreateRooms(clock);
         var host = "host";
         var invited = "invited";
-        var created = rooms.Create(host, new CreateTeamMatchRequest());
+        var created = rooms.CreateV2(host, new CreateTeamMatchRequest());
         var matchId = created.Lobby!.MatchId;
         var reserve = rooms.Reserve(
             matchId,
@@ -196,7 +196,7 @@ public sealed class TeamMatchLifecycleTests
         var rooms = CreateRooms(new Clock());
         var host = "host";
         var invited = "invited";
-        var created = rooms.Create(host, new CreateTeamMatchRequest());
+        var created = rooms.CreateV2(host, new CreateTeamMatchRequest());
         var matchId = created.Lobby!.MatchId;
         rooms.Reserve(
             matchId,
@@ -292,9 +292,7 @@ public sealed class TeamMatchLifecycleTests
     public void LegacyLobbyKeepsItsNoDeadlineBehavior()
     {
         var clock = new Clock();
-        var rooms = CreateRooms(
-            clock,
-            lifecycleVersion: TeamMatchLobbyLifecycleVersion.Legacy);
+        var rooms = CreateRooms(clock);
         var host = "host";
         var invited = "invited";
         var created = rooms.Create(host, new CreateTeamMatchRequest());
@@ -335,11 +333,58 @@ public sealed class TeamMatchLifecycleTests
         Assert.NotNull(rooms.GetCoordinatorForAudit(matchId));
     }
 
+    [Fact]
+    public void LegacyAndV2LobbiesCoexistWithIndependentDeadlines()
+    {
+        var clock = new Clock();
+        var rooms = CreateRooms(clock);
+        var legacy = rooms.Create("legacy-host", new CreateTeamMatchRequest());
+        var v2 = rooms.CreateV2("v2-host", new CreateTeamMatchRequest());
+        var legacyId = legacy.Lobby!.MatchId;
+        var v2Id = v2.Lobby!.MatchId;
+
+        clock.Advance(TeamMatchLobbyService.WaitingLifetime);
+
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.RotateInvite(legacyId, "legacy-host").Status);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Conflict,
+            rooms.RotateInvite(v2Id, "v2-host").Status);
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Waiting,
+            rooms.GetLifecycleStateForAudit(legacyId));
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Expired,
+            rooms.GetLifecycleStateForAudit(v2Id));
+    }
+
+    [Fact]
+    public void BotSchedulingFailureCannotRollbackPublishedV2Start()
+    {
+        var rooms = CreateRooms(new Clock());
+        var (matchId, host) = CreateReadyLobby(rooms);
+        rooms.AutomationRequested += () =>
+            throw new InvalidOperationException("Scheduling failed.");
+
+        Assert.Throws<InvalidOperationException>(() => rooms.Start(matchId, host));
+
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Started,
+            rooms.GetLifecycleStateForAudit(matchId));
+        Assert.NotNull(rooms.GetCoordinatorForAudit(matchId));
+        Assert.False(rooms.RollbackStart(new TeamMatchStartLease(
+            matchId,
+            host,
+            Guid.NewGuid(),
+            4,
+            true,
+            Array.Empty<TeamMatchHumanSeat>())));
+    }
+
     private static TeamMatchLobbyService CreateRooms(
         Clock clock,
-        Func<int, bool, TeamMatchCoreCoordinator>? createGame = null,
-        TeamMatchLobbyLifecycleVersion lifecycleVersion =
-            TeamMatchLobbyLifecycleVersion.V2) =>
+        Func<int, bool, TeamMatchCoreCoordinator>? createGame = null) =>
         new(
             null,
             createGame
@@ -348,14 +393,13 @@ public sealed class TeamMatchLifecycleTests
                         deals,
                         10_620,
                         barometerEnabled: barometer)),
-            timeProvider: clock,
-            lifecycleVersion: lifecycleVersion);
+            timeProvider: clock);
 
     private static (string MatchId, string Host) CreateReadyLobby(
         TeamMatchLobbyService rooms)
     {
         var host = "host-" + Guid.NewGuid().ToString("N");
-        var created = rooms.Create(
+        var created = rooms.CreateV2(
             host,
             new CreateTeamMatchRequest { ScheduledDeals = 4 });
         var matchId = created.Lobby!.MatchId;

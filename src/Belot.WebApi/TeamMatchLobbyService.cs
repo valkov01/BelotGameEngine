@@ -167,8 +167,6 @@ internal sealed partial class TeamMatchLobbyService
 
     private readonly TimeProvider timeProvider;
 
-    private readonly TeamMatchLobbyLifecycleVersion lifecycleVersion;
-
     private int automationScanCursor;
 
     private long nextAutomationLease;
@@ -193,8 +191,7 @@ internal sealed partial class TeamMatchLobbyService
         IConfiguration? configuration,
         Func<int, bool, TeamMatchCoreCoordinator> createGame,
         Func<string, IPlayer>? createBot = null,
-        TimeProvider? timeProvider = null,
-        TeamMatchLobbyLifecycleVersion lifecycleVersion = TeamMatchLobbyLifecycleVersion.V2)
+        TimeProvider? timeProvider = null)
     {
         this.publicEventCapacity = Math.Clamp(
             configuration?.GetValue("TeamMatch:PublicEventsPerTable", 512) ?? 512,
@@ -209,7 +206,6 @@ internal sealed partial class TeamMatchLobbyService
         this.createGame = createGame ?? throw new ArgumentNullException(nameof(createGame));
         this.createBot = createBot ?? BotProfiles.Create;
         this.timeProvider = timeProvider ?? TimeProvider.System;
-        this.lifecycleVersion = lifecycleVersion;
     }
 
     private sealed class SeatState
@@ -262,7 +258,26 @@ internal sealed partial class TeamMatchLobbyService
         public TeamMatchSeatActionBoundary? Actions { get; set; }
     }
 
-    public TeamMatchLobbyResult Create(string callerUserId, CreateTeamMatchRequest? request)
+    public TeamMatchLobbyResult Create(
+        string callerUserId,
+        CreateTeamMatchRequest? request) =>
+        this.Create(
+            callerUserId,
+            request,
+            TeamMatchLobbyLifecycleVersion.Legacy);
+
+    internal TeamMatchLobbyResult CreateV2(
+        string callerUserId,
+        CreateTeamMatchRequest? request) =>
+        this.Create(
+            callerUserId,
+            request,
+            TeamMatchLobbyLifecycleVersion.V2);
+
+    private TeamMatchLobbyResult Create(
+        string callerUserId,
+        CreateTeamMatchRequest? request,
+        TeamMatchLobbyLifecycleVersion lifecycleVersion)
     {
         if (string.IsNullOrWhiteSpace(callerUserId)
             || request == null || request.ScheduledDeals is < 4 or > 20
@@ -289,7 +304,7 @@ internal sealed partial class TeamMatchLobbyService
             var match = new RoomState
             {
                 Id = id,
-                LifecycleVersion = this.lifecycleVersion,
+                LifecycleVersion = lifecycleVersion,
                 CreatedAt = createdAt,
                 WaitingDeadlineAt = createdAt + WaitingLifetime,
                 LifecycleState = TeamMatchLobbyLifecycleState.Waiting,
@@ -573,33 +588,36 @@ internal sealed partial class TeamMatchLobbyService
         }
 
         var lease = begin.Lease!;
+        TeamMatchCoreCoordinator game;
+        TeamMatchSeatActionBoundary actions;
         try
         {
-            var game = this.createGame(lease.ScheduledDeals, lease.BarometerEnabled);
+            game = this.createGame(lease.ScheduledDeals, lease.BarometerEnabled);
             ConfigureHumanSeats(game, lease.HumanSeats);
-            var actions = new TeamMatchSeatActionBoundary(
+            actions = new TeamMatchSeatActionBoundary(
                 game,
                 lease.HumanSeats,
                 this.publicEventCapacity);
-            if (!this.CompleteStart(lease, game, actions))
-            {
-                throw new InvalidOperationException("The Team Match start attempt is no longer owned.");
-            }
-
-            lock (this.gate)
-            {
-                var match = this.rooms[matchId];
-                this.ScheduleAssignedBots(match, 1);
-                this.ScheduleAssignedBots(match, 2);
-                return new TeamMatchLobbyResult(
-                    TeamMatchLobbyStatus.Success,
-                    View(match, callerUserId));
-            }
         }
         catch
         {
             this.RollbackStart(lease);
             throw;
+        }
+
+        if (!this.CompleteStart(lease, game, actions))
+        {
+            throw new InvalidOperationException("The Team Match start attempt is no longer owned.");
+        }
+
+        lock (this.gate)
+        {
+            var match = this.rooms[matchId];
+            this.ScheduleAssignedBots(match, 1);
+            this.ScheduleAssignedBots(match, 2);
+            return new TeamMatchLobbyResult(
+                TeamMatchLobbyStatus.Success,
+                View(match, callerUserId));
         }
     }
 
