@@ -239,6 +239,7 @@ builder.Services
         "TeamMatch automation bounds are invalid.")
     .ValidateOnStart();
 builder.Services.AddSingleton<TeamMatchLobbyService>();
+builder.Services.AddSingleton<TeamMatchCoordinatedCreationService>();
 builder.Services.AddHostedService<TeamMatchBotAutomationService>();
 
 var app = builder.Build();

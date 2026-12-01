@@ -458,6 +458,214 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.DoesNotContain("private-target", exception.ToString(), StringComparison.Ordinal);
     }
 
+    [PostgresInvitationFact]
+    public async Task CoordinatedTeamMatchCreationUsesSharedPinAndFixedDeadline()
+    {
+        var now = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+        await using var context = await TestDatabase.CreateAsync(now);
+        var multiplayer = await context
+            .CreateRegistry(new DeterministicRandom(new[] { 234567 }))
+            .IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "room"));
+        Assert.Equal("234567", multiplayer.Code);
+
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(new[] { 234567, 234568 }));
+        var rooms = CreateTeamRooms(context);
+        var creation = new TeamMatchCoordinatedCreationService(registry, rooms);
+        var request = new CreateTeamMatchRequest
+        {
+            Name = "Postgres",
+            ScheduledDeals = 10,
+            BarometerEnabled = false,
+            OrganizerTable = 2,
+            OrganizerSeat = Belot.Engine.Players.PlayerPosition.North,
+        };
+
+        var created = await creation.CreateAsync("host", request);
+
+        Assert.Equal(TeamMatchCreationStatus.Success, created.Status);
+        Assert.Equal("234568", created.Invitation!.Code);
+        Assert.NotEqual(created.Invitation.Code, created.Invitation.LinkToken);
+        Assert.Equal("Postgres", created.Lobby!.Name);
+        Assert.Equal(10, created.Lobby.ScheduledDeals);
+        Assert.False(created.Lobby.BarometerEnabled);
+        Assert.Equal(2, created.Lobby.YourSeat.Table);
+        Assert.Equal(
+            Belot.Engine.Players.PlayerPosition.North,
+            created.Lobby.YourSeat.Seat);
+        Assert.Equal(
+            now.AddHours(24),
+            created.Invitation.Invitation!.AdmissionExpiresAt);
+        Assert.Null(created.Invitation.Invitation.ReservationExpiresAt);
+        Assert.Equal(
+            1,
+            await context.CountActiveTeamInvitationsAsync());
+
+        context.Advance(TimeSpan.FromHours(24));
+        Assert.Equal(
+            LobbyInvitationResolveStatus.AdmissionClosed,
+            (await registry.ResolveByCodeAsync(created.Invitation.Code)).Status);
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Expired,
+            rooms.GetLifecycleStateForAudit(created.Lobby.MatchId));
+    }
+
+    [PostgresInvitationFact]
+    public async Task CoordinatedTeamMatchAllocationFailureDoesNotPublish()
+    {
+        await using var context = await TestDatabase.CreateAsync(
+            maxAllocationAttempts: 1);
+        await context
+            .CreateRegistry(new DeterministicRandom(new[] { 9 }))
+            .IssueAsync(context.Request(LobbyInvitationMode.Multiplayer, "room"));
+        var rooms = CreateTeamRooms(context);
+        var creation = new TeamMatchCoordinatedCreationService(
+            context.CreateRegistry(new DeterministicRandom(new[] { 9 })),
+            rooms);
+
+        var result = await creation.CreateAsync(
+            "host",
+            new CreateTeamMatchRequest());
+
+        Assert.Equal(TeamMatchCreationStatus.AllocationFailed, result.Status);
+        Assert.Equal(LobbyInvitationIssueStatus.Exhausted, result.Invitation!.Status);
+        Assert.Equal(0, rooms.CountRegistryManagedRoomsForAudit());
+        Assert.Equal(0, rooms.CountStagedCreationsForAudit());
+    }
+
+    [PostgresInvitationFact]
+    public async Task CoordinatedTeamMatchDeadlineElapsedDuringAllocationDoesNotPublish()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var random = new DeterministicRandom(new[] { 55 })
+        {
+            OnNext = () => context.Advance(TimeSpan.FromHours(24)),
+        };
+        var registry = context.CreateRegistry(random);
+        var rooms = CreateTeamRooms(context);
+
+        var result = await new TeamMatchCoordinatedCreationService(registry, rooms)
+            .CreateAsync("host", new CreateTeamMatchRequest());
+
+        Assert.Equal(TeamMatchCreationStatus.AllocationFailed, result.Status);
+        Assert.Equal(LobbyInvitationIssueStatus.AdmissionClosed, result.Invitation!.Status);
+        Assert.Equal(0, rooms.CountRegistryManagedRoomsForAudit());
+        Assert.Equal(0, await context.CountActiveTeamInvitationsAsync());
+    }
+
+    [PostgresInvitationFact]
+    public async Task DatabaseCommitFailureAndAmbiguousCommitDoNotPublishOrLeaveInvitation()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var beforeCommitRooms = CreateTeamRooms(context);
+        var beforeCommit = context.CreateRegistry(
+            new DeterministicRandom(new[] { 81 }),
+            commit: (_, _) => Task.FromException(
+                new InvalidOperationException("Commit failed before acknowledgement.")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new TeamMatchCoordinatedCreationService(beforeCommit, beforeCommitRooms)
+                .CreateAsync("host", new CreateTeamMatchRequest()));
+        Assert.Equal(0, beforeCommitRooms.CountRegistryManagedRoomsForAudit());
+        Assert.Equal(0, beforeCommitRooms.CountStagedCreationsForAudit());
+        Assert.Equal(0, await context.CountActiveTeamInvitationsAsync());
+
+        var ambiguous = context.CreateRegistry(
+            new DeterministicRandom(new[] { 82 }, initialFillSequence: 10),
+            commit: async (transaction, cancellationToken) =>
+            {
+                await transaction.CommitAsync(cancellationToken);
+                throw new InvalidOperationException("Commit acknowledgement lost.");
+            });
+        var ambiguousRooms = CreateTeamRooms(context);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new TeamMatchCoordinatedCreationService(ambiguous, ambiguousRooms)
+                .CreateAsync("host", new CreateTeamMatchRequest()));
+        Assert.Equal(0, ambiguousRooms.CountRegistryManagedRoomsForAudit());
+        Assert.Equal(0, ambiguousRooms.CountStagedCreationsForAudit());
+        Assert.Equal(0, await context.CountActiveTeamInvitationsAsync());
+    }
+
+    [PostgresInvitationFact]
+    public async Task PublicationFailureCompensatesOnlyTheExactOwnerAndInvitation()
+    {
+        await using var context = await TestDatabase.CreateAsync(
+            maxAllocationAttempts: 1);
+        TeamMatchCreationCandidate? candidate = null;
+        var rooms = CreateTeamRooms(
+            context,
+            staged =>
+            {
+                candidate = staged;
+                throw new InvalidOperationException("Local publication failed.");
+            });
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(new[] { 101 }));
+        var creation = new TeamMatchCoordinatedCreationService(registry, rooms);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            creation.CreateAsync("host", new CreateTeamMatchRequest()));
+
+        Assert.NotNull(candidate);
+        Assert.Null(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            candidate!.MatchId));
+        Assert.Equal(0, rooms.CountRegistryManagedRoomsForAudit());
+        Assert.Equal(0, rooms.CountStagedCreationsForAudit());
+        var quarantineRooms = CreateTeamRooms(context);
+        var quarantined = await new TeamMatchCoordinatedCreationService(
+            context.CreateRegistry(
+                new DeterministicRandom(
+                    new[] { 101 },
+                    initialFillSequence: 5)),
+            quarantineRooms).CreateAsync(
+                "quarantined",
+                new CreateTeamMatchRequest());
+        Assert.Equal(TeamMatchCreationStatus.AllocationFailed, quarantined.Status);
+        context.Advance(TimeSpan.FromMinutes(10));
+        var reused = await new TeamMatchCoordinatedCreationService(
+            context.CreateRegistry(
+                new DeterministicRandom(
+                    new[] { 101 },
+                    initialFillSequence: 10)),
+            quarantineRooms).CreateAsync(
+                "reused",
+                new CreateTeamMatchRequest());
+        Assert.Equal(TeamMatchCreationStatus.Success, reused.Status);
+        Assert.Equal("000101", reused.Invitation!.Code);
+
+        var other = context.CreateRegistry(
+            new DeterministicRandom(new[] { 102 }, initialFillSequence: 20));
+        var issued = await other.IssueAsync(
+            context.Request(
+                LobbyInvitationMode.TeamMatch,
+                "exact-owner",
+                "generation-current"));
+        var exact = new TeamMatchCreationCandidate(
+            "exact-owner",
+            "generation-current",
+            Guid.NewGuid(),
+            "host",
+            context.Now,
+            context.Now.AddHours(24),
+            "match",
+            null,
+            "one",
+            "two",
+            4,
+            true,
+            1,
+            Belot.Engine.Players.PlayerPosition.South);
+        Assert.False(await registry.CompensateTeamMatchAsync(
+            exact with { OwnerGeneration = "generation-other" },
+            issued.Invitation!.InvitationId));
+        Assert.NotNull(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            "exact-owner"));
+        Assert.True(await registry.CompensateTeamMatchAsync(
+            exact,
+            issued.Invitation.InvitationId));
+    }
+
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)
     {
         var setRoleSql = authenticated ? "SET ROLE authenticated;" : "SET ROLE anon;";
@@ -487,6 +695,15 @@ public sealed class PostgresLobbyInvitationRegistryTests
             Keys = keys.ToDictionary(pair => pair.KeyId, pair => Convert.ToBase64String(pair.Key), StringComparer.Ordinal),
             MaxAllocationAttempts = 16,
         });
+
+    private static TeamMatchLobbyService CreateTeamRooms(
+        TestDatabase context,
+        Action<TeamMatchCreationCandidate>? beforePublication = null) =>
+        new(
+            null,
+            (_, _) => new TeamMatchCoreCoordinator(4),
+            timeProvider: new DatabaseClock(context),
+            beforeRegistryPublication: beforePublication);
 
     private sealed class TestDatabase : IAsyncDisposable
     {
@@ -594,7 +811,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
         public PostgresLobbyInvitationRegistry CreateRegistry(
             ILobbyInvitationRandom random,
             LobbyInvitationSettings? settings = null,
-            int? maxAllocationAttempts = null)
+            int? maxAllocationAttempts = null,
+            Func<NpgsqlTransaction, CancellationToken, Task>? commit = null)
         {
             if (settings is null && maxAllocationAttempts is not null)
             {
@@ -613,7 +831,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 this.DataSource,
                 settings ?? this.Settings,
                 () => this.Now,
-                random);
+                random,
+                commit);
         }
 
         public LobbyInvitationRequest Request(
@@ -634,7 +853,24 @@ public sealed class PostgresLobbyInvitationRegistryTests
             return (string?)await command.ExecuteScalarAsync();
         }
 
+        public async Task<int> CountActiveTeamInvitationsAsync()
+        {
+            await using var connection = await this.DataSource.OpenConnectionAsync();
+            await using var command = new NpgsqlCommand(
+                """
+                SELECT count(*) FROM public.lobby_invitations
+                WHERE mode = 'TeamMatch' AND released_at IS NULL;
+                """,
+                connection);
+            return Convert.ToInt32(await command.ExecuteScalarAsync());
+        }
+
         public ValueTask DisposeAsync() => this.DataSource.DisposeAsync();
+    }
+
+    private sealed class DatabaseClock(TestDatabase database) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => database.Now;
     }
 
     private sealed class DeterministicRandom(
@@ -646,10 +882,13 @@ public sealed class PostgresLobbyInvitationRegistryTests
         private int fillSequence = initialFillSequence;
         private int codesRequested;
 
+        public Action? OnNext { get; set; }
+
         public int CodesRequested => Volatile.Read(ref this.codesRequested);
 
         public int NextInt32(int exclusiveMax)
         {
+            this.OnNext?.Invoke();
             Interlocked.Increment(ref this.codesRequested);
             if (!this.remainingCodes.TryDequeue(out var value))
             {

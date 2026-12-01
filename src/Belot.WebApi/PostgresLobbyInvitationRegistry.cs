@@ -1,6 +1,7 @@
 ﻿namespace Belot.WebApi;
 
 using System.Data;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 
 using Npgsql;
@@ -15,17 +16,20 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     private readonly LobbyInvitationSettings settings;
     private readonly Func<DateTimeOffset> utcNow;
     private readonly ILobbyInvitationRandom random;
+    private readonly Func<NpgsqlTransaction, CancellationToken, Task>? commit;
 
     public PostgresLobbyInvitationRegistry(
         NpgsqlDataSource dataSource,
         LobbyInvitationSettings settings,
         Func<DateTimeOffset> utcNow,
-        ILobbyInvitationRandom random)
+        ILobbyInvitationRandom random,
+        Func<NpgsqlTransaction, CancellationToken, Task>? commit = null)
     {
         this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
         this.utcNow = utcNow ?? throw new ArgumentNullException(nameof(utcNow));
         this.random = random ?? throw new ArgumentNullException(nameof(random));
+        this.commit = commit;
     }
 
     public Task<LobbyInvitationIssueResult> IssueAsync(
@@ -208,6 +212,139 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
             await session.Transaction.CommitAsync(cancellationToken);
             return PrestartInvitationPolicy.ResultFor(room, issued);
+        });
+
+    internal Task<LobbyInvitationIssueResult> IssueTeamMatchAsync(
+        TeamMatchCreationCandidate candidate,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(candidate);
+            LobbyInvitationRules.EnsureValidTarget(
+                LobbyInvitationMode.TeamMatch,
+                candidate.MatchId,
+                candidate.OwnerGeneration);
+            var session = await this.OpenLockedSessionAsync(cancellationToken);
+            LobbyInvitationIssueResult issued;
+            try
+            {
+                var now = this.GetCurrentTime();
+                var request = TeamMatchInvitationPolicy.Request(candidate, now);
+                if (request is null)
+                {
+                    return LobbyInvitationIssueResult.Failure(
+                        LobbyInvitationIssueStatus.AdmissionClosed);
+                }
+
+                issued = await this.IssueInTransactionAsync(
+                    session.Connection,
+                    session.Transaction,
+                    request,
+                    now,
+                    cancellationToken);
+                if (!issued.IsIssued)
+                {
+                    return issued;
+                }
+
+                if (this.GetCurrentTime() >= candidate.WaitingDeadlineAt)
+                {
+                    return LobbyInvitationIssueResult.Failure(
+                        LobbyInvitationIssueStatus.AdmissionClosed);
+                }
+
+                try
+                {
+                    await (this.commit is null
+                        ? session.Transaction.CommitAsync(cancellationToken)
+                        : this.commit(session.Transaction, cancellationToken));
+                }
+                catch (Exception commitFailure)
+                {
+                    var invitationId = issued.Invitation!.InvitationId;
+                    await session.DisposeAsync();
+                    session = null!;
+                    try
+                    {
+                        await this.CompensateTeamMatchAsync(
+                            candidate,
+                            invitationId,
+                            CancellationToken.None);
+                    }
+                    catch (Exception compensationFailure)
+                    {
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match invitation commit outcome could not be safely compensated.",
+                            compensationFailure);
+                    }
+
+                    ExceptionDispatchInfo.Capture(commitFailure).Throw();
+                    throw new InvalidOperationException();
+                }
+
+                if (this.GetCurrentTime() >= candidate.WaitingDeadlineAt)
+                {
+                    var invitationId = issued.Invitation!.InvitationId;
+                    await session.DisposeAsync();
+                    session = null!;
+                    await this.CompensateTeamMatchAsync(
+                        candidate,
+                        invitationId,
+                        CancellationToken.None);
+                    return LobbyInvitationIssueResult.Failure(
+                        LobbyInvitationIssueStatus.AdmissionClosed);
+                }
+
+                return issued;
+            }
+            finally
+            {
+                if (session is not null)
+                {
+                    await session.DisposeAsync();
+                }
+            }
+        });
+
+    internal Task<bool> CompensateTeamMatchAsync(
+        TeamMatchCreationCandidate candidate,
+        Guid invitationId,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(candidate);
+            LobbyInvitationRules.EnsureValidTarget(
+                LobbyInvitationMode.TeamMatch,
+                candidate.MatchId,
+                candidate.OwnerGeneration);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            var now = this.GetCurrentTime();
+            await using var command = new NpgsqlCommand(
+                """
+                UPDATE public.lobby_invitations
+                SET released_at = @released_at, release_reason = @reason
+                WHERE invitation_id = @invitation_id
+                    AND mode = @mode
+                    AND target_id = @target_id
+                    AND owner_generation = @owner_generation
+                    AND released_at IS NULL
+                    AND (reservation_expires_at IS NULL OR reservation_expires_at > @now);
+                """,
+                session.Connection,
+                session.Transaction);
+            command.Parameters.AddWithValue("released_at", NpgsqlDbType.TimestampTz, now);
+            command.Parameters.AddWithValue(
+                "reason",
+                NpgsqlDbType.Text,
+                LobbyInvitationReleaseReason.Cancelled.ToString());
+            command.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, invitationId);
+            command.Parameters.AddWithValue("mode", NpgsqlDbType.Text, LobbyInvitationMode.TeamMatch.ToString());
+            command.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, candidate.MatchId);
+            command.Parameters.AddWithValue("owner_generation", NpgsqlDbType.Text, candidate.OwnerGeneration);
+            command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
+            var released = await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+            await session.Transaction.CommitAsync(cancellationToken);
+            return released;
         });
 
     internal Task<PrestartInvitationResult> RotateMultiplayerAsync(

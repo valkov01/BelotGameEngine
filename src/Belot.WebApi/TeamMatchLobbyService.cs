@@ -151,11 +151,16 @@ internal sealed partial class TeamMatchLobbyService
         PlayerPosition.North, PlayerPosition.West,
     };
 
-    internal static readonly TimeSpan WaitingLifetime = TimeSpan.FromHours(24);
+    internal static readonly TimeSpan WaitingLifetime =
+        TeamMatchInvitationPolicy.AdmissionLifetime;
 
     private readonly object gate = new();
 
     private readonly Dictionary<string, RoomState> rooms = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<Guid, TeamMatchCreationCandidate> stagedCreations = new();
+
+    private readonly string ownerGeneration = NewSecret(16);
 
     private readonly int publicEventCapacity;
 
@@ -166,6 +171,8 @@ internal sealed partial class TeamMatchLobbyService
     private readonly int maximumActiveMatches;
 
     private readonly TimeProvider timeProvider;
+
+    private readonly Action<TeamMatchCreationCandidate>? beforeRegistryPublication;
 
     private int automationScanCursor;
 
@@ -191,7 +198,8 @@ internal sealed partial class TeamMatchLobbyService
         IConfiguration? configuration,
         Func<int, bool, TeamMatchCoreCoordinator> createGame,
         Func<string, IPlayer>? createBot = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        Action<TeamMatchCreationCandidate>? beforeRegistryPublication = null)
     {
         this.publicEventCapacity = Math.Clamp(
             configuration?.GetValue("TeamMatch:PublicEventsPerTable", 512) ?? 512,
@@ -206,6 +214,7 @@ internal sealed partial class TeamMatchLobbyService
         this.createGame = createGame ?? throw new ArgumentNullException(nameof(createGame));
         this.createBot = createBot ?? BotProfiles.Create;
         this.timeProvider = timeProvider ?? TimeProvider.System;
+        this.beforeRegistryPublication = beforeRegistryPublication;
     }
 
     private sealed class SeatState
@@ -234,6 +243,14 @@ internal sealed partial class TeamMatchLobbyService
         public TeamMatchLobbyLifecycleState LifecycleState { get; set; }
 
         public Guid? StartAttemptId { get; set; }
+
+        public required bool RegistryManaged { get; init; }
+
+        public string? InvitationOwnerGeneration { get; init; }
+
+        public Guid? InvitationId { get; init; }
+
+        public Guid? CreationAttemptId { get; init; }
 
         public required string HostId { get; init; }
 
@@ -274,22 +291,116 @@ internal sealed partial class TeamMatchLobbyService
             request,
             TeamMatchLobbyLifecycleVersion.V2);
 
+    internal TeamMatchCreationStageResult StageRegistryManagedV2(
+        string callerUserId,
+        CreateTeamMatchRequest? request)
+    {
+        var validationError = ValidateCreate(callerUserId, request);
+        if (validationError != null)
+        {
+            return new TeamMatchCreationStageResult(
+                TeamMatchCreationStatus.Invalid,
+                Error: validationError);
+        }
+
+        var validRequest = request!;
+        lock (this.gate)
+        {
+            string matchId;
+            do
+            {
+                matchId = NewSecret(16);
+            }
+            while (this.rooms.ContainsKey(matchId)
+                || this.stagedCreations.Values.Any(candidate =>
+                    string.Equals(candidate.MatchId, matchId, StringComparison.Ordinal)));
+
+            var createdAt = LobbyInvitationRules.TruncateToMicroseconds(
+                this.timeProvider.GetUtcNow());
+            var candidate = new TeamMatchCreationCandidate(
+                matchId,
+                this.ownerGeneration,
+                Guid.NewGuid(),
+                callerUserId,
+                createdAt,
+                createdAt + WaitingLifetime,
+                TextOrDefault(validRequest.Name, $"Отборен мач #{matchId[..8]}"),
+                string.IsNullOrWhiteSpace(validRequest.Description) ? null : validRequest.Description.Trim(),
+                TextOrDefault(validRequest.Team1Name, "Отбор 1"),
+                TextOrDefault(validRequest.Team2Name, "Отбор 2"),
+                validRequest.ScheduledDeals,
+                validRequest.BarometerEnabled,
+                validRequest.OrganizerTable,
+                validRequest.OrganizerSeat);
+            this.stagedCreations.Add(candidate.AttemptId, candidate);
+            return new TeamMatchCreationStageResult(
+                TeamMatchCreationStatus.Success,
+                candidate);
+        }
+    }
+
+    internal TeamMatchLobbyDto PublishRegistryManagedV2(
+        TeamMatchCreationCandidate candidate,
+        LobbyInvitationRecord invitation)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        ArgumentNullException.ThrowIfNull(invitation);
+        lock (this.gate)
+        {
+            if (!this.stagedCreations.TryGetValue(candidate.AttemptId, out var owned)
+                || !ReferenceEquals(owned, candidate)
+                || invitation.Mode != LobbyInvitationMode.TeamMatch
+                || invitation.TargetId != candidate.MatchId
+                || invitation.OwnerGeneration != candidate.OwnerGeneration
+                || this.rooms.ContainsKey(candidate.MatchId))
+            {
+                throw new InvalidOperationException(
+                    "The Team Match creation attempt is no longer owned.");
+            }
+
+            if (this.timeProvider.GetUtcNow() >= candidate.WaitingDeadlineAt)
+            {
+                throw new InvalidOperationException(
+                    "The Team Match admission deadline elapsed before publication.");
+            }
+
+            this.beforeRegistryPublication?.Invoke(candidate);
+            var room = CreateRoomState(
+                candidate.MatchId,
+                candidate.HostUserId,
+                candidate,
+                TeamMatchLobbyLifecycleVersion.V2,
+                registryManaged: true,
+                invitationId: invitation.InvitationId);
+            this.rooms.Add(candidate.MatchId, room);
+            this.stagedCreations.Remove(candidate.AttemptId);
+            return View(room, candidate.HostUserId);
+        }
+    }
+
+    internal bool DiscardRegistryManagedV2(TeamMatchCreationCandidate candidate)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        lock (this.gate)
+        {
+            return this.stagedCreations.TryGetValue(candidate.AttemptId, out var owned)
+                && ReferenceEquals(owned, candidate)
+                && this.stagedCreations.Remove(candidate.AttemptId);
+        }
+    }
+
     private TeamMatchLobbyResult Create(
         string callerUserId,
         CreateTeamMatchRequest? request,
         TeamMatchLobbyLifecycleVersion lifecycleVersion)
     {
-        if (string.IsNullOrWhiteSpace(callerUserId)
-            || request == null || request.ScheduledDeals is < 4 or > 20
-            || !ValidSeat(request.OrganizerTable, request.OrganizerSeat)
-            || !ValidOptionalText(request.Name, 80)
-            || !ValidOptionalText(request.Description, 300)
-            || !ValidOptionalText(request.Team1Name, 40)
-            || !ValidOptionalText(request.Team2Name, 40))
+        var validationError = ValidateCreate(callerUserId, request);
+        if (validationError != null)
         {
-            return Invalid("Invalid match configuration (4–20 deals, valid initial seat and bounded names).");
+            return Invalid(validationError);
         }
 
+        var validRequest = request!;
         lock (this.gate)
         {
             var id = NewSecret(16);
@@ -299,7 +410,7 @@ internal sealed partial class TeamMatchLobbyService
                          from seat in CompassSeats
                          select new SeatState { Table = table, Position = seat }).ToArray();
             var hostSeat = seats.Single(seat =>
-                seat.Table == request.OrganizerTable && seat.Position == request.OrganizerSeat);
+                seat.Table == validRequest.OrganizerTable && seat.Position == validRequest.OrganizerSeat);
             hostSeat.UserId = callerUserId;
             var match = new RoomState
             {
@@ -308,13 +419,14 @@ internal sealed partial class TeamMatchLobbyService
                 CreatedAt = createdAt,
                 WaitingDeadlineAt = createdAt + WaitingLifetime,
                 LifecycleState = TeamMatchLobbyLifecycleState.Waiting,
+                RegistryManaged = false,
                 HostId = callerUserId,
-                Name = TextOrDefault(request.Name, $"Отборен мач #{id[..8]}"),
-                Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(),
-                Team1Name = TextOrDefault(request.Team1Name, "Отбор 1"),
-                Team2Name = TextOrDefault(request.Team2Name, "Отбор 2"),
-                ScheduledDeals = request.ScheduledDeals,
-                BarometerEnabled = request.BarometerEnabled,
+                Name = TextOrDefault(validRequest.Name, $"Отборен мач #{id[..8]}"),
+                Description = string.IsNullOrWhiteSpace(validRequest.Description) ? null : validRequest.Description.Trim(),
+                Team1Name = TextOrDefault(validRequest.Team1Name, "Отбор 1"),
+                Team2Name = TextOrDefault(validRequest.Team2Name, "Отбор 2"),
+                ScheduledDeals = validRequest.ScheduledDeals,
+                BarometerEnabled = validRequest.BarometerEnabled,
                 InviteCodeHash = HashCode(invitationCode),
                 Seats = seats,
             };
@@ -356,6 +468,11 @@ internal sealed partial class TeamMatchLobbyService
             if (match == null)
             {
                 return new TeamMatchLobbyResult(TeamMatchLobbyStatus.NotFound);
+            }
+
+            if (match.RegistryManaged)
+            {
+                return Conflict("Use the coordinated invitation path for this Team Match.");
             }
 
             if (!CodeMatches(match.InviteCodeHash, request.InvitationCode))
@@ -529,7 +646,7 @@ internal sealed partial class TeamMatchLobbyService
 
             target.ReservedUserId = request.ReservedUserId;
             match.PreStartInvitations.Remove((request.Table, request.Seat));
-            if (request.ReservedUserId != null)
+            if (request.ReservedUserId != null && !match.RegistryManaged)
             {
                 match.PreStartInvitations.Add(
                     (request.Table, request.Seat),
@@ -553,6 +670,11 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
+            if (match.RegistryManaged)
+            {
+                return Conflict("Use the coordinated rotation path for this Team Match.");
+            }
+
             var lifecycleError = this.PrestartMutationError(match);
             if (lifecycleError != null)
             {
@@ -575,6 +697,12 @@ internal sealed partial class TeamMatchLobbyService
     {
         lock (this.gate)
         {
+            var managed = this.Find(matchId);
+            if (managed?.RegistryManaged == true)
+            {
+                return Conflict("Use the coordinated start path for this Team Match.");
+            }
+
             if (this.Find(matchId)?.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
             {
                 return this.StartLegacy(matchId, callerUserId);
@@ -816,6 +944,22 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
+    internal int CountRegistryManagedRoomsForAudit()
+    {
+        lock (this.gate)
+        {
+            return this.rooms.Values.Count(room => room.RegistryManaged);
+        }
+    }
+
+    internal int CountStagedCreationsForAudit()
+    {
+        lock (this.gate)
+        {
+            return this.stagedCreations.Count;
+        }
+    }
+
     internal TeamMatchLobbyResult CancelForLifecycle(string matchId, string callerUserId)
     {
         lock (this.gate)
@@ -1012,4 +1156,54 @@ internal sealed partial class TeamMatchLobbyService
 
     private static TeamMatchLobbyResult Conflict(string error) =>
         new(TeamMatchLobbyStatus.Conflict, Error: error);
+
+    private static string? ValidateCreate(
+        string callerUserId,
+        CreateTeamMatchRequest? request) =>
+        string.IsNullOrWhiteSpace(callerUserId)
+        || request == null || request.ScheduledDeals is < 4 or > 20
+        || !ValidSeat(request.OrganizerTable, request.OrganizerSeat)
+        || !ValidOptionalText(request.Name, 80)
+        || !ValidOptionalText(request.Description, 300)
+        || !ValidOptionalText(request.Team1Name, 40)
+        || !ValidOptionalText(request.Team2Name, 40)
+            ? "Invalid match configuration (4–20 deals, valid initial seat and bounded names)."
+            : null;
+
+    private static RoomState CreateRoomState(
+        string id,
+        string hostUserId,
+        TeamMatchCreationCandidate candidate,
+        TeamMatchLobbyLifecycleVersion lifecycleVersion,
+        bool registryManaged,
+        Guid? invitationId)
+    {
+        var seats = (from table in new[] { 1, 2 }
+                     from seat in CompassSeats
+                     select new SeatState { Table = table, Position = seat }).ToArray();
+        seats.Single(seat =>
+            seat.Table == candidate.OrganizerTable
+            && seat.Position == candidate.OrganizerSeat).UserId = hostUserId;
+        return new RoomState
+        {
+            Id = id,
+            LifecycleVersion = lifecycleVersion,
+            CreatedAt = candidate.CreatedAt,
+            WaitingDeadlineAt = candidate.WaitingDeadlineAt,
+            LifecycleState = TeamMatchLobbyLifecycleState.Waiting,
+            RegistryManaged = registryManaged,
+            InvitationOwnerGeneration = registryManaged ? candidate.OwnerGeneration : null,
+            InvitationId = invitationId,
+            CreationAttemptId = registryManaged ? candidate.AttemptId : null,
+            HostId = hostUserId,
+            Name = candidate.Name,
+            Description = candidate.Description,
+            Team1Name = candidate.Team1Name,
+            Team2Name = candidate.Team2Name,
+            ScheduledDeals = candidate.ScheduledDeals,
+            BarometerEnabled = candidate.BarometerEnabled,
+            InviteCodeHash = Array.Empty<byte>(),
+            Seats = seats,
+        };
+    }
 }

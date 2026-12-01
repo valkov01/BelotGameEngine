@@ -338,12 +338,15 @@ internal sealed partial class TeamMatchLobbyService
                 .SelectMany(room =>
                 {
                     this.ExpireWaiting(room);
-                    var prestart = room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy
-                        || room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting
+                    var prestart = !room.RegistryManaged
+                        && (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy
+                            || room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting)
                         ? room.PreStartInvitations.Values
                         : Enumerable.Empty<TeamMatchReplacementInvitationInternal>();
                     return prestart
-                    .Concat(room.ReplacementInvitations.Values)
+                    .Concat(room.RegistryManaged
+                        ? Enumerable.Empty<TeamMatchReplacementInvitationInternal>()
+                        : room.ReplacementInvitations.Values)
                     .Where(invite => invite.UserId == userId)
                     .Select(invite => PublicInvite(room, invite));
                 }).ToArray();
@@ -361,6 +364,11 @@ internal sealed partial class TeamMatchLobbyService
             if (room == null)
             {
                 return new TeamMatchHostResult(TeamMatchLobbyStatus.NotFound);
+            }
+
+            if (room.RegistryManaged)
+            {
+                return ConflictHost("Use the coordinated invitation path for this Team Match.");
             }
 
             if (string.IsNullOrWhiteSpace(invitationId) || IsMember(room, userId))

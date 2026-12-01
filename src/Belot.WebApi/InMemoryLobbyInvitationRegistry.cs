@@ -107,6 +107,68 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal TeamMatchCreationResult CreateTeamMatch(
+        TeamMatchLobbyService rooms,
+        TeamMatchCreationCandidate candidate,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        ArgumentNullException.ThrowIfNull(candidate);
+
+        // Coordinated in-memory operations always acquire the registry lock before
+        // the Team Match monitor.
+        lock (this.gate)
+        {
+            var now = this.GetCurrentTime();
+            var request = TeamMatchInvitationPolicy.Request(candidate, now);
+            if (request is null)
+            {
+                return new TeamMatchCreationResult(
+                    TeamMatchCreationStatus.AllocationFailed);
+            }
+
+            var issued = this.IssueLocked(request, now);
+            if (!issued.IsIssued)
+            {
+                return new TeamMatchCreationResult(
+                    TeamMatchCreationStatus.AllocationFailed,
+                    Invitation: issued);
+            }
+
+            if (this.GetCurrentTime() >= candidate.WaitingDeadlineAt)
+            {
+                this.ReleaseExactTeamMatchLocked(
+                    candidate,
+                    issued.Invitation!.InvitationId,
+                    this.GetCurrentTime());
+                return new TeamMatchCreationResult(
+                    TeamMatchCreationStatus.AllocationFailed,
+                    Invitation: LobbyInvitationIssueResult.Failure(
+                        LobbyInvitationIssueStatus.AdmissionClosed));
+            }
+
+            try
+            {
+                var lobby = rooms.PublishRegistryManagedV2(
+                    candidate,
+                    issued.Invitation!);
+                return new TeamMatchCreationResult(
+                    TeamMatchCreationStatus.Success,
+                    lobby,
+                    issued);
+            }
+            catch
+            {
+                this.ReleaseExactTeamMatchLocked(
+                    candidate,
+                    issued.Invitation!.InvitationId,
+                    this.GetCurrentTime());
+                throw;
+            }
+        }
+    }
+
     internal Task<PrestartInvitationResult> RotateMultiplayerAsync(
         InMemoryMultiplayerRoomRepository rooms, string roomId, string userId, CancellationToken cancellationToken = default)
     {
@@ -612,6 +674,32 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
             && quarantine > TimeSpan.Zero
             && LobbyInvitationRules.ExpiresAt(releasedAt, quarantine) is { } quarantineExpiresAt
             && quarantineExpiresAt > now;
+    }
+
+    private bool ReleaseExactTeamMatchLocked(
+        TeamMatchCreationCandidate candidate,
+        Guid invitationId,
+        DateTimeOffset now)
+    {
+        var target = new TargetKey(
+            LobbyInvitationMode.TeamMatch,
+            candidate.MatchId);
+        if (!this.activeByTarget.TryGetValue(target, out var activeId)
+            || activeId != invitationId
+            || !this.invitations.TryGetValue(activeId, out var invitation)
+            || invitation.Record.InvitationId != invitationId
+            || !string.Equals(
+                invitation.Record.OwnerGeneration,
+                candidate.OwnerGeneration,
+                StringComparison.Ordinal)
+            || !invitation.Record.IsReserved(now))
+        {
+            return false;
+        }
+
+        this.Release(invitation, now, LobbyInvitationReleaseReason.Cancelled);
+        this.PruneReleased(now);
+        return true;
     }
 
     private int ExpireDue(DateTimeOffset now)

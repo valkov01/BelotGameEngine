@@ -256,6 +256,11 @@ internal sealed class LobbyInvitationStorageException : InvalidOperationExceptio
         : base(message)
     {
     }
+
+    public LobbyInvitationStorageException(string message, Exception innerException)
+        : base(message, innerException)
+    {
+    }
 }
 
 internal static class LobbyInvitationRules
