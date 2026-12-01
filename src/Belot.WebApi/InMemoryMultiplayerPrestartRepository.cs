@@ -179,6 +179,9 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
     public ValueTask<PrestartRoomResult> AdmitVerifiedAsync(string roomId, string userId, CancellationToken cancellationToken) =>
         this.MutatePrestart(roomId, room => MultiplayerPrestartRules.Admit(room, userId), cancellationToken);
 
+    public ValueTask<PrestartRoomResult> LeaveAsync(string roomId, string userId, CancellationToken cancellationToken) =>
+        this.MutatePrestart(roomId, room => MultiplayerPrestartRules.Leave(room, userId), cancellationToken);
+
     internal PrestartRoomResult AdmitWithRevalidation(string roomId, string userId, Func<bool> revalidate)
     {
         lock (this.sync)

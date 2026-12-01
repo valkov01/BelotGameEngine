@@ -33,6 +33,7 @@ internal enum PrestartRoomStatus
     MembersNotReady,
     SeatsIncomplete,
     InvitationUnavailable,
+    HostCannotLeave,
 }
 
 internal sealed record PrestartRoomResult(PrestartRoomStatus Status, PrestartMultiplayerRoom? Room = null);
@@ -113,7 +114,7 @@ internal static class PrestartInvitationPolicy
         }, result.IsIssued ? room : null, result);
 }
 
-/// <summary>Trusted server-only operations. Admission must be authorized before calling AdmitVerifiedAsync.</summary>
+/// <summary>Trusted server-only operations. Callers must validate identity and authorize admission before calling AdmitVerifiedAsync.</summary>
 internal interface IMultiplayerPrestartRepository
 {
     ValueTask<PrestartMultiplayerRoom> CreatePrestartAsync(
@@ -124,6 +125,9 @@ internal interface IMultiplayerPrestartRepository
     ValueTask<PrestartMultiplayerRoom?> FindPrestartAsync(string roomId, CancellationToken cancellationToken);
 
     ValueTask<PrestartRoomResult> AdmitVerifiedAsync(string roomId, string userId, CancellationToken cancellationToken);
+
+    /// <summary>Removes the verified caller's own guest membership; userId must not be a client-selected target.</summary>
+    ValueTask<PrestartRoomResult> LeaveAsync(string roomId, string userId, CancellationToken cancellationToken);
 
     ValueTask<PrestartRoomResult> SelectSeatAsync(
         string roomId,
@@ -177,6 +181,22 @@ internal static class MultiplayerPrestartRules
         }
 
         return Success(room, room.Members.Append(new PrestartRoomMember(userId, null, DateTimeOffset.UtcNow, false)));
+    }
+
+    public static PrestartRoomResult Leave(PrestartMultiplayerRoom room, string userId)
+    {
+        ValidateUserId(userId);
+        if (string.Equals(room.HostUserId, userId, StringComparison.Ordinal))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.HostCannotLeave, room);
+        }
+
+        if (!room.Members.Any(member => string.Equals(member.UserId, userId, StringComparison.Ordinal)))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.NotMember, room);
+        }
+
+        return Success(room, room.Members.Where(member => !string.Equals(member.UserId, userId, StringComparison.Ordinal)));
     }
 
     public static PrestartRoomResult SelectSeat(PrestartMultiplayerRoom room, string userId, PlayerPosition? seat)

@@ -149,6 +149,18 @@ public sealed class MultiplayerPrestartRepositoryTests
             (user, credential) => coordinated.RedeemMultiplayerAsync(user, credential, true),
             clock);
         await ExerciseStartRollbackAsync(dataSource, first, coordinated);
+        var departureClock = new CoordinatedMultiplayerStartTests.Clock();
+        var departureRegistry = new PostgresLobbyInvitationRegistry(dataSource, CoordinatedMultiplayerStartTests.Settings(), departureClock.Read, new SecureLobbyInvitationRandom());
+        await PrestartDepartureTests.ExerciseAsync(
+            first,
+            second,
+            departureRegistry,
+            departureRegistry,
+            departureRegistry,
+            (host, max) => departureRegistry.CreateMultiplayerAsync(host, max),
+            (user, credential) => departureRegistry.RedeemMultiplayerAsync(user, credential, true),
+            departureClock);
+        Assert.Equal(PrestartRoomStatus.NotFound, (await first.LeaveAsync(legacyRoom.RoomId, "legacy-member", Cancellation)).Status);
 
         await using var verifyConnection = await dataSource.OpenConnectionAsync();
         await using (var versionChecks = new NpgsqlCommand(

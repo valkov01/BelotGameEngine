@@ -74,6 +74,9 @@ internal sealed partial class PostgresMultiplayerRoomRepository
     public ValueTask<PrestartRoomResult> AdmitVerifiedAsync(string roomId, string userId, CancellationToken cancellationToken) =>
         this.MutatePrestartAsync(roomId, room => MultiplayerPrestartRules.Admit(room, userId), cancellationToken);
 
+    public ValueTask<PrestartRoomResult> LeaveAsync(string roomId, string userId, CancellationToken cancellationToken) =>
+        this.MutatePrestartAsync(roomId, room => MultiplayerPrestartRules.Leave(room, userId), cancellationToken);
+
     public ValueTask<PrestartRoomResult> SelectSeatAsync(
         string roomId,
         string userId,
@@ -199,6 +202,19 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         var result = mutation(room);
         if (result.Status == PrestartRoomStatus.Success)
         {
+            var removed = room.Members.SingleOrDefault(previous =>
+                !result.Room!.Members.Any(current => string.Equals(current.UserId, previous.UserId, StringComparison.Ordinal)));
+            if (removed is not null)
+            {
+                await using var delete = new NpgsqlCommand(
+                    "DELETE FROM multiplayer_prestart_members WHERE room_id = @room_id AND user_id = @user_id;",
+                    connection,
+                    transaction);
+                delete.Parameters.AddWithValue("room_id", roomId);
+                delete.Parameters.AddWithValue("user_id", removed.UserId);
+                await delete.ExecuteNonQueryAsync(cancellationToken);
+            }
+
             var member = result.Room!.Members.SingleOrDefault(candidate => !room.Members.Contains(candidate));
             if (member is not null)
             {

@@ -219,6 +219,12 @@ same transaction; the in-memory provider takes the registry lock before the room
 both through membership publication. Both revalidate the credential after waiting for the room.
 This is not a public endpoint or complete invitation lifecycle integration; callers must not use a
 separately resolved credential as admission authorization.
+Authenticated server callers may explicitly remove their own guest membership from a waiting
+version-2 room, whether seated or ready. The host must cancel instead. Departure frees the seat
+and membership capacity without adding a bot or changing the invitation; a guest may rejoin using
+the same valid invitation. Callers must supply the verified caller's identity, never a target
+chosen by the client. Refresh and disconnect do not remove membership. This operation is internal;
+there is no public departure endpoint.
 Internal coordinated creation publishes a version-2 room and its invitation together; host-only
 rotation requires the room to remain waiting. Admission ends 24 hours after room creation, including
 after rotation. The code remains reserved until released, with a 10-minute quarantine after release.
