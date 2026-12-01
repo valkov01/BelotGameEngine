@@ -33,6 +33,40 @@ The profiles match the app: Random is `RandomPlayer`, Beginner `DummyPlayer`, Sk
 `SmartPlayer`, Expert `ClaudePlayerProfiles.CreateExpert()`, and Master
 `ClaudePlayerProfiles.CreateHeuristic()`.
 
+### Version-2 multiplayer invitations
+
+These endpoints are separate from the legacy lobby API and disabled unless
+`Multiplayer:V2:Enabled` is true. Enabling them requires `Multiplayer:Maintenance:Enabled=true`
+and valid `LobbyInvitations:CurrentKeyId` and `LobbyInvitations:Keys:<id>` (base64 HMAC keys of
+at least 32 bytes). Keep old keys while their codes remain reserved or quarantined. Apply all
+multiplayer migrations when using PostgreSQL. Never put keys in source control or logs.
+
+All three endpoints require a validated Supabase bearer token and send `Cache-Control: no-store`.
+`POST /api/multiplayer/v2/lobbies` creates a four-human lobby and returns `{ lobby, pin, linkToken }`
+with 201 and a member-only Location. The credentials are shown only on issuance; share them privately.
+`POST /api/multiplayer/v2/lobbies/redeem` accepts exactly one of `{"pin":"123456"}` or
+`{"linkToken":"..."}` and returns the lobby, including on repeated admission. It never accepts a
+room or seat selection. Invalid, expired and wrong-mode credentials return the same 404; a full
+lobby returns 409. `GET /api/multiplayer/v2/lobbies/{roomId}` returns 404 for nonmembers or missing
+lobbies. The lobby contains status, caller's host role, human display names (nullable), `isYou`,
+`isHost`, nullable absolute `seat`, `isReady`, bot seat/profile assignments, and the 24-hour
+waiting admission deadline `expiresAt`. It contains no account IDs or invitation credentials.
+Host role is independent of seat. No v2 seat, ready, bot, leave, cancel, rotation or start API
+is exposed yet.
+
+Mandatory process-local fixed-window limits apply before parsing/looking up credentials and are
+independent of the existing global limiter. Under `Multiplayer:V2`, defaults are
+`RedemptionUserPerMinute=5`, `RedemptionUserPerHour=30`, `RedemptionIpPerMinute=30`,
+`RedemptionIpPerHour=120`, with the same defaults for `CreationUserPerMinute`,
+`CreationUserPerHour`, `CreationIpPerMinute` and `CreationIpPerHour`. PIN and link requests share
+redemption budgets. Each limit must be 1–10000; `MaximumPartitions` defaults to 10000 and must
+be 2–100000. At capacity, new partitions fail closed with 429 and `Retry-After`; idle partitions
+are removed at most once per minute after an hour of inactivity. Limits reset on
+restart and are not shared across instances; use a trusted shared edge/distributed limiter for
+multi-instance deployments. IP is the connection remote address, not client-supplied forwarding
+headers: configure trusted proxy handling at the deployment boundary or clients behind a proxy
+may share one budget. Avoid logging request bodies and response bodies at proxies and telemetry.
+
 ### Team Match public-event playback
 
 Authenticated Team Match members can fetch their current private seat snapshot and replay the

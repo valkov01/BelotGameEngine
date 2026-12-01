@@ -342,6 +342,56 @@
         }
       }
     },
+    "/api/multiplayer/v2/lobbies": {
+      "post": {
+        "operationId": "createMultiplayerV2Lobby",
+        "summary": "Create a version-2 lobby",
+        "description": "Disabled by default. Creates a four-human lobby and returns its PIN and link token only to its authenticated host. Credentials must be shared privately.",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "201": {
+            "description": "Created. Location identifies the member-only lobby.",
+            "headers": { "Location": { "schema": { "type": "string" } } },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateMultiplayerV2LobbyResponse" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled." },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "description": "Invitation allocation unavailable." }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/redeem": {
+      "post": {
+        "operationId": "redeemMultiplayerV2Invitation",
+        "summary": "Redeem one PIN or link token",
+        "description": "Both credentials share an attempt budget. No room ID or seat is supplied. Repeat admission by the same member is idempotent.",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RedeemMultiplayerV2InvitationRequest" } } } },
+        "responses": {
+          "200": { "description": "Admitted or already a member.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" } } } },
+          "400": { "description": "Supply exactly one credential." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled or invitation unavailable." },
+          "409": { "description": "Lobby is full." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/{roomId}": {
+      "get": {
+        "operationId": "getMultiplayerV2Lobby",
+        "summary": "Read a version-2 lobby as a member",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Member-scoped lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
     "/api/multiplayer/lobbies": {
       "post": {
         "operationId": "createMultiplayerLobby",
@@ -728,6 +778,55 @@
       }
     },
     "schemas": {
+      "RedeemMultiplayerV2InvitationRequest": {
+        "type": "object",
+        "description": "Supply exactly one non-null credential. Credentials are not trimmed.",
+        "properties": {
+          "pin": { "type": "string", "nullable": true, "pattern": "^[0-9]{6}$" },
+          "linkToken": { "type": "string", "nullable": true, "description": "43-character base64url token." }
+        }
+      },
+      "CreateMultiplayerV2LobbyResponse": {
+        "type": "object",
+        "required": ["lobby", "pin", "linkToken"],
+        "properties": {
+          "lobby": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" },
+          "pin": { "type": "string" },
+          "linkToken": { "type": "string" }
+        }
+      },
+      "MultiplayerV2LobbyResponse": {
+        "type": "object",
+        "required": ["roomId", "status", "isHost", "maximumHumanPlayers", "expiresAt", "players", "bots"],
+        "properties": {
+          "roomId": { "type": "string" },
+          "status": { "type": "string", "enum": ["WaitingForPlayers", "Starting", "Started", "Cancelled", "Expired"] },
+          "isHost": { "type": "boolean" },
+          "maximumHumanPlayers": { "type": "integer" },
+          "expiresAt": { "type": "string", "format": "date-time", "description": "Waiting-lobby admission deadline." },
+          "players": { "type": "array", "items": { "$ref": "#/components/schemas/MultiplayerV2MemberResponse" } },
+          "bots": { "type": "array", "items": { "$ref": "#/components/schemas/MultiplayerV2BotResponse" } }
+        }
+      },
+      "MultiplayerV2MemberResponse": {
+        "type": "object",
+        "required": ["displayName", "isYou", "isHost", "seat", "isReady"],
+        "properties": {
+          "displayName": { "type": "string", "nullable": true },
+          "isYou": { "type": "boolean" },
+          "isHost": { "type": "boolean" },
+          "seat": { "type": "string", "nullable": true, "enum": ["South", "East", "North", "West"] },
+          "isReady": { "type": "boolean" }
+        }
+      },
+      "MultiplayerV2BotResponse": {
+        "type": "object",
+        "required": ["seat", "profileId"],
+        "properties": {
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "profileId": { "type": "string" }
+        }
+      },
       "HealthResponse": {
         "type": "object",
         "required": ["status"],

@@ -201,7 +201,7 @@ public sealed class PrestartInvitationCoordinationTests
 
     private sealed class Fixture
     {
-        private long ticks = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero).Ticks;
+        private readonly CoordinatedMultiplayerStartTests.Clock clock = new();
 
         public Fixture(params int[] codes)
         {
@@ -212,13 +212,14 @@ public sealed class PrestartInvitationCoordinationTests
                 MaxAllocationAttempts = 1,
                 CodeReuseQuarantine = TimeSpan.FromHours(2),
             });
+            this.Rooms = new InMemoryMultiplayerRoomRepository(this.clock);
             this.Random = new SequenceRandom(codes);
             this.Registry = new InMemoryLobbyInvitationRegistry(settings, () => this.Now, this.Random);
         }
 
-        public DateTimeOffset Now => new(Interlocked.Read(ref this.ticks), TimeSpan.Zero);
+        public DateTimeOffset Now => this.clock.GetUtcNow();
 
-        public InMemoryMultiplayerRoomRepository Rooms { get; } = new();
+        public InMemoryMultiplayerRoomRepository Rooms { get; }
 
         public InMemoryLobbyInvitationRegistry Registry { get; }
 
@@ -227,7 +228,7 @@ public sealed class PrestartInvitationCoordinationTests
         public int RoomCount => ((System.Collections.IDictionary)typeof(InMemoryMultiplayerRoomRepository)
             .GetField("prestartRooms", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(this.Rooms)!).Count;
 
-        public void Advance(TimeSpan duration) => Interlocked.Add(ref this.ticks, duration.Ticks);
+        public void Advance(TimeSpan duration) => this.clock.Advance(duration);
     }
 
     private sealed class SequenceRandom(IEnumerable<int> codes) : ILobbyInvitationRandom

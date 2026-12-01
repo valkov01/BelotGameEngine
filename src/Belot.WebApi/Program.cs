@@ -169,6 +169,16 @@ else
 }
 
 builder.Services.AddLobbyInvitationRegistry(builder.Configuration);
+builder.Services.AddOptions<MultiplayerV2Options>()
+    .Bind(builder.Configuration.GetSection(MultiplayerV2Options.SectionName))
+    .Validate(options => options.ValidLimits(), "Multiplayer v2 rate limit bounds are invalid.")
+    .Validate(options => !options.Enabled || builder.Configuration.GetValue("Multiplayer:Maintenance:Enabled", false),
+        "Multiplayer v2 requires multiplayer maintenance.")
+    .Validate(options => !options.Enabled || V2InvitationConfigurationValid(builder.Configuration),
+        "Multiplayer v2 requires valid lobby invitation keys.")
+    .ValidateOnStart();
+builder.Services.AddSingleton<MultiplayerV2RateLimiter>();
+builder.Services.AddSingleton<MultiplayerV2LobbyService>();
 builder.Services.AddSingleton<Func<ICoordinatedMultiplayerStart>>(services => () =>
 {
     var invitations = services.GetRequiredService<ILobbyInvitationRegistry>();
@@ -244,11 +254,48 @@ bool HybridRateLimitEnabled() =>
 bool IsTeamMatchEndpoint(HttpContext context) =>
     context.GetEndpoint()?.Metadata.GetMetadata<TeamMatchRateLimitMetadata>() is not null;
 app.UseCors();
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/api/multiplayer/v2/lobbies"))
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers.Pragma = "no-cache";
+        if (!context.RequestServices.GetRequiredService<Microsoft.Extensions.Options.IOptions<MultiplayerV2Options>>().Value.Enabled)
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+    }
+
+    await next();
+});
 app.UseWhen(
     context => HybridRateLimitEnabled() && IsTeamMatchEndpoint(context),
     branch => branch.UseMiddleware<HybridIpRateLimitMiddleware>());
 app.UseAuthentication();
 app.UseAuthorization();
+app.Use(async (context, next) =>
+{
+    var rate = context.GetEndpoint()?.Metadata.GetMetadata<MultiplayerV2RateMetadata>();
+    if (rate is not null)
+    {
+        var userId = context.User.FindFirst("sub")?.Value;
+        if (context.User.Identity?.IsAuthenticated != true || string.IsNullOrWhiteSpace(userId))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        var limiter = context.RequestServices.GetRequiredService<MultiplayerV2RateLimiter>();
+        if (!limiter.TryAcquire(rate.Kind, userId, context.Connection.RemoteIpAddress?.ToString(), out var retryAfter))
+        {
+            await RateLimitDiagnostics.RejectAsync(context, "multiplayer-v2", "redacted", retryAfter);
+            return;
+        }
+    }
+
+    await next();
+});
 app.UseWhen(
     _ => HybridRateLimitEnabled(),
     branch => branch.UseMiddleware<TeamMatchRateLimitMiddleware>());
@@ -260,6 +307,7 @@ app.UseStaticFiles();
 app.MapGet("/api/health", () => Results.Ok(new HealthResponse("ok")));
 app.MapGet("/api/bots", () => Results.Ok(BotProfiles.All));
 app.MapMultiplayerRoomEndpoints();
+app.MapMultiplayerV2LobbyEndpoints();
 app.MapTeamMatchLobbyEndpoints();
 app.MapTeamMatchHostEndpoints();
 app.MapHub<MultiplayerRealtimeHub>("/hubs/multiplayer", options =>
@@ -317,6 +365,20 @@ app.MapPost("/api/games/{gameId}/actions", async (string gameId, GameActionReque
 });
 
 app.Run();
+
+static bool V2InvitationConfigurationValid(IConfiguration configuration)
+{
+    var options = configuration.GetSection(LobbyInvitationOptions.SectionName).Get<LobbyInvitationOptions>() ?? new LobbyInvitationOptions();
+    try
+    {
+        _ = LobbyInvitationSettings.Create(options);
+        return true;
+    }
+    catch (LobbyInvitationConfigurationException)
+    {
+        return false;
+    }
+}
 
 public partial class Program
 {
