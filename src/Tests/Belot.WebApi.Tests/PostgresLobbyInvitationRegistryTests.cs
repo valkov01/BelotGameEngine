@@ -500,6 +500,15 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Equal(
             1,
             await context.CountActiveTeamInvitationsAsync());
+        Assert.Equal(
+            0,
+            registry.PendingTeamMatchCompensationCountForAudit());
+        Assert.Equal(
+            new TeamMatchCompensationRetryResult(0, 0, 0),
+            await registry.RetryPendingTeamMatchCompensationsAsync(8));
+        Assert.NotNull(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId));
 
         context.Advance(TimeSpan.FromHours(24));
         Assert.Equal(
@@ -569,20 +578,78 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Equal(0, beforeCommitRooms.CountStagedCreationsForAudit());
         Assert.Equal(0, await context.CountActiveTeamInvitationsAsync());
 
+        var compensationFails = true;
         var ambiguous = context.CreateRegistry(
             new DeterministicRandom(new[] { 82 }, initialFillSequence: 10),
             commit: async (transaction, cancellationToken) =>
             {
                 await transaction.CommitAsync(cancellationToken);
                 throw new InvalidOperationException("Commit acknowledgement lost.");
-            });
+            },
+            beforeCompensate: (_, _) => compensationFails
+                ? Task.FromException(new InvalidOperationException(
+                    "Compensation failed."))
+                : Task.CompletedTask);
         var ambiguousRooms = CreateTeamRooms(context);
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(() =>
             new TeamMatchCoordinatedCreationService(ambiguous, ambiguousRooms)
                 .CreateAsync("host", new CreateTeamMatchRequest()));
         Assert.Equal(0, ambiguousRooms.CountRegistryManagedRoomsForAudit());
         Assert.Equal(0, ambiguousRooms.CountStagedCreationsForAudit());
+        Assert.Equal(1, ambiguous.PendingTeamMatchCompensationCountForAudit());
+        Assert.Equal(1, await context.CountActiveTeamInvitationsAsync());
+
+        compensationFails = false;
+        Assert.Equal(
+            new TeamMatchCompensationRetryResult(1, 1, 0),
+            await ambiguous.RetryPendingTeamMatchCompensationsAsync(8));
         Assert.Equal(0, await context.CountActiveTeamInvitationsAsync());
+        Assert.Equal(
+            new TeamMatchCompensationRetryResult(0, 0, 0),
+            await ambiguous.RetryPendingTeamMatchCompensationsAsync(8));
+    }
+
+    [PostgresInvitationFact]
+    public async Task PublicationCompensationFailureIsRetriedWithoutPublishing()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var compensationFails = true;
+        TeamMatchCreationCandidate? candidate = null;
+        var rooms = CreateTeamRooms(
+            context,
+            staged =>
+            {
+                candidate = staged;
+                throw new InvalidOperationException("Local publication failed.");
+            });
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(new[] { 91 }),
+            beforeCompensate: (_, _) => compensationFails
+                ? Task.FromException(new InvalidOperationException(
+                    "Compensation failed."))
+                : Task.CompletedTask);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new TeamMatchCoordinatedCreationService(registry, rooms)
+                .CreateAsync("host", new CreateTeamMatchRequest()));
+
+        Assert.NotNull(candidate);
+        Assert.Equal(0, rooms.CountRegistryManagedRoomsForAudit());
+        Assert.Equal(0, rooms.CountStagedCreationsForAudit());
+        Assert.Equal(1, registry.PendingTeamMatchCompensationCountForAudit());
+        Assert.NotNull(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            candidate!.MatchId));
+
+        compensationFails = false;
+        var retried = await registry.RetryPendingTeamMatchCompensationsAsync(1);
+        Assert.Equal(new TeamMatchCompensationRetryResult(1, 1, 0), retried);
+        Assert.Null(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            candidate.MatchId));
+        Assert.Equal(
+            new TeamMatchCompensationRetryResult(0, 0, 0),
+            await registry.RetryPendingTeamMatchCompensationsAsync(1));
     }
 
     [PostgresInvitationFact]
@@ -658,6 +725,12 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.False(await registry.CompensateTeamMatchAsync(
             exact with { OwnerGeneration = "generation-other" },
             issued.Invitation!.InvitationId));
+        Assert.False(await registry.CompensateTeamMatchAsync(
+            exact with { MatchId = "different-target" },
+            issued.Invitation.InvitationId));
+        Assert.False(await registry.CompensateTeamMatchAsync(
+            exact,
+            Guid.NewGuid()));
         Assert.NotNull(await registry.FindActiveAsync(
             LobbyInvitationMode.TeamMatch,
             "exact-owner"));
@@ -812,7 +885,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
             ILobbyInvitationRandom random,
             LobbyInvitationSettings? settings = null,
             int? maxAllocationAttempts = null,
-            Func<NpgsqlTransaction, CancellationToken, Task>? commit = null)
+            Func<NpgsqlTransaction, CancellationToken, Task>? commit = null,
+            Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null)
         {
             if (settings is null && maxAllocationAttempts is not null)
             {
@@ -832,7 +906,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 settings ?? this.Settings,
                 () => this.Now,
                 random,
-                commit);
+                commit,
+                beforeCompensate);
         }
 
         public LobbyInvitationRequest Request(

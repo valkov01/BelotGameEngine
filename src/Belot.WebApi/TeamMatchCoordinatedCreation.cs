@@ -40,6 +40,21 @@ internal sealed record TeamMatchCreationStageResult(
     TeamMatchCreationCandidate? Candidate = null,
     string? Error = null);
 
+internal sealed record TeamMatchCompensationIdentity(
+    Guid InvitationId,
+    LobbyInvitationMode Mode,
+    string TargetId,
+    string OwnerGeneration,
+    Guid AttemptId)
+{
+    public override string ToString() => nameof(TeamMatchCompensationIdentity);
+}
+
+internal sealed record TeamMatchCompensationRetryResult(
+    int Processed,
+    int Released,
+    int Remaining);
+
 internal static class TeamMatchInvitationPolicy
 {
     public static readonly TimeSpan AdmissionLifetime = TimeSpan.FromHours(24);
@@ -105,9 +120,13 @@ internal sealed class TeamMatchCoordinatedCreationService(
 
                     try
                     {
+                        var lobby = postgres.PublishTeamMatch(
+                            candidate,
+                            issued.Invitation!,
+                            rooms);
                         result = new TeamMatchCreationResult(
                             TeamMatchCreationStatus.Success,
-                            rooms.PublishRegistryManagedV2(candidate, issued.Invitation!),
+                            lobby,
                             issued);
                     }
                     catch

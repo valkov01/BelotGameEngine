@@ -11,25 +11,32 @@ using NpgsqlTypes;
 internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry, ICoordinatedMultiplayerStart, ICoordinatedMultiplayerClosure, ICoordinatedMultiplayerCompletion
 {
     private const long AdvisoryLockKey = 0x4C495652;
+    private const int MaximumPendingCompensations = 256;
 
     private readonly NpgsqlDataSource dataSource;
     private readonly LobbyInvitationSettings settings;
     private readonly Func<DateTimeOffset> utcNow;
     private readonly ILobbyInvitationRandom random;
     private readonly Func<NpgsqlTransaction, CancellationToken, Task>? commit;
+    private readonly Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate;
+    private readonly object compensationGate = new();
+    private readonly Dictionary<Guid, TeamMatchCompensationIdentity> pendingCompensations = new();
+    private readonly HashSet<Guid> compensationsInProgress = new();
 
     public PostgresLobbyInvitationRegistry(
         NpgsqlDataSource dataSource,
         LobbyInvitationSettings settings,
         Func<DateTimeOffset> utcNow,
         ILobbyInvitationRandom random,
-        Func<NpgsqlTransaction, CancellationToken, Task>? commit = null)
+        Func<NpgsqlTransaction, CancellationToken, Task>? commit = null,
+        Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null)
     {
         this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
         this.utcNow = utcNow ?? throw new ArgumentNullException(nameof(utcNow));
         this.random = random ?? throw new ArgumentNullException(nameof(random));
         this.commit = commit;
+        this.beforeCompensate = beforeCompensate;
     }
 
     public Task<LobbyInvitationIssueResult> IssueAsync(
@@ -253,6 +260,15 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         LobbyInvitationIssueStatus.AdmissionClosed);
                 }
 
+                var pending = CreateCompensationIdentity(
+                    candidate,
+                    issued.Invitation!.InvitationId);
+                if (!this.RememberCompensation(pending))
+                {
+                    throw new LobbyInvitationStorageException(
+                        "The Team Match compensation recovery capacity is full.");
+                }
+
                 try
                 {
                     await (this.commit is null
@@ -309,14 +325,153 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     internal Task<bool> CompensateTeamMatchAsync(
         TeamMatchCreationCandidate candidate,
         Guid invitationId,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        return this.CompensateTeamMatchAsync(
+            CreateCompensationIdentity(candidate, invitationId),
+            cancellationToken);
+    }
+
+    internal TeamMatchLobbyDto PublishTeamMatch(
+        TeamMatchCreationCandidate candidate,
+        LobbyInvitationRecord invitation,
+        TeamMatchLobbyService rooms)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        ArgumentNullException.ThrowIfNull(invitation);
+        ArgumentNullException.ThrowIfNull(rooms);
+        var identity = CreateCompensationIdentity(
+            candidate,
+            invitation.InvitationId);
+        lock (this.compensationGate)
+        {
+            if (!this.pendingCompensations.TryGetValue(
+                    identity.InvitationId,
+                    out var pending)
+                || pending != identity
+                || this.compensationsInProgress.Contains(identity.InvitationId))
+            {
+                throw new InvalidOperationException(
+                    "The Team Match invitation is not available for publication.");
+            }
+
+            var lobby = rooms.PublishRegistryManagedV2(
+                candidate,
+                invitation);
+            this.pendingCompensations.Remove(identity.InvitationId);
+            return lobby;
+        }
+    }
+
+    internal async Task<TeamMatchCompensationRetryResult> RetryPendingTeamMatchCompensationsAsync(
+        int maximum,
+        CancellationToken cancellationToken = default)
+    {
+        if (maximum is < 1 or > 32)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maximum));
+        }
+
+        TeamMatchCompensationIdentity[] pending;
+        lock (this.compensationGate)
+        {
+            pending = this.pendingCompensations.Values
+                .Take(maximum)
+                .ToArray();
+        }
+
+        var released = 0;
+        var failures = new List<Exception>();
+        foreach (var identity in pending)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if (await this.CompensateTeamMatchAsync(
+                    identity,
+                    cancellationToken,
+                    requirePending: true))
+                {
+                    released++;
+                }
+            }
+            catch (Exception failure)
+            {
+                failures.Add(failure);
+            }
+        }
+
+        int remaining;
+        lock (this.compensationGate)
+        {
+            remaining = this.pendingCompensations.Count;
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new LobbyInvitationStorageException(
+                "One or more Team Match compensation retries failed.",
+                new AggregateException(failures));
+        }
+
+        return new TeamMatchCompensationRetryResult(
+            pending.Length,
+            released,
+            remaining);
+    }
+
+    internal int PendingTeamMatchCompensationCountForAudit()
+    {
+        lock (this.compensationGate)
+        {
+            return this.pendingCompensations.Count;
+        }
+    }
+
+    private async Task<bool> CompensateTeamMatchAsync(
+        TeamMatchCompensationIdentity identity,
+        CancellationToken cancellationToken,
+        bool requirePending = false)
+    {
+        var ownsPending = this.BeginCompensation(
+            identity,
+            requirePending);
+        try
+        {
+            if (this.beforeCompensate is not null)
+            {
+                await this.beforeCompensate(identity, cancellationToken);
+            }
+
+            var released = await this.CompensateExactTeamMatchAsync(
+                identity,
+                cancellationToken);
+            this.FinishCompensation(
+                identity,
+                remove: true,
+                ownsPending);
+            return released;
+        }
+        catch
+        {
+            this.FinishCompensation(
+                identity,
+                remove: false,
+                ownsPending);
+            throw;
+        }
+    }
+
+    private Task<bool> CompensateExactTeamMatchAsync(
+        TeamMatchCompensationIdentity identity,
+        CancellationToken cancellationToken) =>
         ExecuteWithoutDatabaseDetailsAsync(async () =>
         {
-            ArgumentNullException.ThrowIfNull(candidate);
             LobbyInvitationRules.EnsureValidTarget(
-                LobbyInvitationMode.TeamMatch,
-                candidate.MatchId,
-                candidate.OwnerGeneration);
+                identity.Mode,
+                identity.TargetId,
+                identity.OwnerGeneration);
             await using var session = await this.OpenLockedSessionAsync(cancellationToken);
             var now = this.GetCurrentTime();
             await using var command = new NpgsqlCommand(
@@ -337,15 +492,102 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 "reason",
                 NpgsqlDbType.Text,
                 LobbyInvitationReleaseReason.Cancelled.ToString());
-            command.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, invitationId);
-            command.Parameters.AddWithValue("mode", NpgsqlDbType.Text, LobbyInvitationMode.TeamMatch.ToString());
-            command.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, candidate.MatchId);
-            command.Parameters.AddWithValue("owner_generation", NpgsqlDbType.Text, candidate.OwnerGeneration);
+            command.Parameters.AddWithValue("invitation_id", NpgsqlDbType.Uuid, identity.InvitationId);
+            command.Parameters.AddWithValue("mode", NpgsqlDbType.Text, identity.Mode.ToString());
+            command.Parameters.AddWithValue("target_id", NpgsqlDbType.Text, identity.TargetId);
+            command.Parameters.AddWithValue("owner_generation", NpgsqlDbType.Text, identity.OwnerGeneration);
             command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, now);
             var released = await command.ExecuteNonQueryAsync(cancellationToken) == 1;
             await session.Transaction.CommitAsync(cancellationToken);
             return released;
         });
+
+    private static TeamMatchCompensationIdentity CreateCompensationIdentity(
+        TeamMatchCreationCandidate candidate,
+        Guid invitationId) =>
+        new(
+            invitationId,
+            LobbyInvitationMode.TeamMatch,
+            candidate.MatchId,
+            candidate.OwnerGeneration,
+            candidate.AttemptId);
+
+    private bool RememberCompensation(TeamMatchCompensationIdentity identity)
+    {
+        lock (this.compensationGate)
+        {
+            if (this.pendingCompensations.TryGetValue(
+                identity.InvitationId,
+                out var pending))
+            {
+                return pending == identity;
+            }
+
+            if (this.pendingCompensations.Count >= MaximumPendingCompensations)
+            {
+                return false;
+            }
+
+            this.pendingCompensations.Add(identity.InvitationId, identity);
+            return true;
+        }
+    }
+
+    private bool BeginCompensation(
+        TeamMatchCompensationIdentity identity,
+        bool requirePending)
+    {
+        lock (this.compensationGate)
+        {
+            if (!this.pendingCompensations.TryGetValue(
+                    identity.InvitationId,
+                    out var pending)
+                || pending != identity)
+            {
+                if (requirePending
+                    || this.pendingCompensations.ContainsKey(
+                        identity.InvitationId))
+                {
+                    throw new InvalidOperationException(
+                        "The pending Team Match invitation identity changed.");
+                }
+
+                return false;
+            }
+
+            if (!this.compensationsInProgress.Add(identity.InvitationId))
+            {
+                throw new InvalidOperationException(
+                    "Compensation for this Team Match invitation is already in progress.");
+            }
+
+            return true;
+        }
+    }
+
+    private void FinishCompensation(
+        TeamMatchCompensationIdentity identity,
+        bool remove,
+        bool ownsPending)
+    {
+        if (!ownsPending)
+        {
+            return;
+        }
+
+        lock (this.compensationGate)
+        {
+            this.compensationsInProgress.Remove(identity.InvitationId);
+            if (remove
+                && this.pendingCompensations.TryGetValue(
+                    identity.InvitationId,
+                    out var pending)
+                && pending == identity)
+            {
+                this.pendingCompensations.Remove(identity.InvitationId);
+            }
+        }
+    }
 
     internal Task<PrestartInvitationResult> RotateMultiplayerAsync(
         string roomId, string userId, CancellationToken cancellationToken = default) =>
