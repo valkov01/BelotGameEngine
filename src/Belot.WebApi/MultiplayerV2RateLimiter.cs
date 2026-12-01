@@ -15,13 +15,22 @@ internal sealed class MultiplayerV2RateLimiter(IOptions<MultiplayerV2Options> op
     public bool TryAcquire(MultiplayerV2RateKind kind, string userId, string? ip, out TimeSpan retryAfter)
     {
         var settings = options.Value;
-        var prefix = kind == MultiplayerV2RateKind.Create ? "c" : "r";
+        var prefix = kind switch
+        {
+            MultiplayerV2RateKind.Create => "c",
+            MultiplayerV2RateKind.Redeem => "r",
+            MultiplayerV2RateKind.Mutate => "m",
+            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+        };
         var userKey = prefix + "u" + Hash(userId);
         var ipKey = prefix + "i" + Hash(ip ?? "unknown");
-        var userMinute = kind == MultiplayerV2RateKind.Create ? settings.CreationUserPerMinute : settings.RedemptionUserPerMinute;
-        var userHour = kind == MultiplayerV2RateKind.Create ? settings.CreationUserPerHour : settings.RedemptionUserPerHour;
-        var ipMinute = kind == MultiplayerV2RateKind.Create ? settings.CreationIpPerMinute : settings.RedemptionIpPerMinute;
-        var ipHour = kind == MultiplayerV2RateKind.Create ? settings.CreationIpPerHour : settings.RedemptionIpPerHour;
+        var (userMinute, userHour, ipMinute, ipHour) = kind switch
+        {
+            MultiplayerV2RateKind.Create => (settings.CreationUserPerMinute, settings.CreationUserPerHour, settings.CreationIpPerMinute, settings.CreationIpPerHour),
+            MultiplayerV2RateKind.Redeem => (settings.RedemptionUserPerMinute, settings.RedemptionUserPerHour, settings.RedemptionIpPerMinute, settings.RedemptionIpPerHour),
+            MultiplayerV2RateKind.Mutate => (settings.MutationUserPerMinute, settings.MutationUserPerHour, settings.MutationIpPerMinute, settings.MutationIpPerHour),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+        };
         var now = timeProvider.GetUtcNow();
         lock (this.gate)
         {

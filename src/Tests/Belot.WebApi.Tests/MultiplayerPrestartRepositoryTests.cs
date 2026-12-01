@@ -111,7 +111,7 @@ public sealed class MultiplayerPrestartRepositoryTests
             completionRegistry,
             completionRegistry,
             (host, max) => completionRegistry.CreateMultiplayerAsync(host, max));
-        await ExerciseCompletionRollbackAsync(dataSource, first);
+        await ExerciseCompletionRollbackAsync(dataSource);
         var closureClock = new CoordinatedMultiplayerStartTests.Clock();
         var closureRooms = new PostgresMultiplayerRoomRepository(dataSource, closureClock);
         var closureRegistry = new PostgresLobbyInvitationRegistry(
@@ -664,9 +664,10 @@ public sealed class MultiplayerPrestartRepositoryTests
         Assert.Equal(PrestartInvitationStatus.Success, (await registry.CreateMultiplayerAsync("delayed-other", 4)).Status);
     }
 
-    private static async Task ExerciseCompletionRollbackAsync(NpgsqlDataSource dataSource, PostgresMultiplayerRoomRepository rooms)
+    private static async Task ExerciseCompletionRollbackAsync(NpgsqlDataSource dataSource)
     {
         var clock = new CoordinatedMultiplayerStartTests.Clock();
+        var rooms = new PostgresMultiplayerRoomRepository(dataSource, clock);
         var registry = new PostgresLobbyInvitationRegistry(
             dataSource, CoordinatedMultiplayerClosureTests.Settings(), clock.Read, new CoordinatedMultiplayerClosureTests.FixedCodeRandom(654321));
         var created = await registry.CreateMultiplayerAsync("completion-rollback-host", 4);

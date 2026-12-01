@@ -79,7 +79,8 @@ internal sealed record MultiplayerGameServiceResult(
     MultiplayerGameSnapshotDto? Snapshot = null,
     MultiplayerGameActionResponse? ActionResponse = null,
     long? CurrentRevision = null,
-    string? Error = null);
+    string? Error = null,
+    bool AutomationPending = false);
 
 internal interface IMultiplayerGameService
 {
@@ -369,9 +370,24 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
 
             if (existing.Status == MultiplayerRoomStatus.Started)
             {
-                return this.games.Find(roomId) is not null
-                    ? new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Success, MultiplayerPrestartRules.ToGameplayRoom(existing))
-                    : new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Gone, Error: "The in-memory match is unavailable after a process restart.");
+                var existingGame = this.games.Find(roomId);
+                if (existingGame is null)
+                {
+                    return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Gone, Error: "The in-memory match is unavailable after a process restart.");
+                }
+
+                await existingGame.Gate.WaitAsync(cancellationToken);
+                try
+                {
+                    return new MultiplayerGameServiceResult(
+                        MultiplayerGameServiceStatus.Success,
+                        MultiplayerPrestartRules.ToGameplayRoom(existing),
+                        AutomationPending: existingGame.InitialAutomation?.AutomationPending == true);
+                }
+                finally
+                {
+                    existingGame.Gate.Release();
+                }
             }
 
             if (!this.games.HasCapacity)
@@ -430,11 +446,13 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
                         var automation = await this.ContinueAutomaticMovesAsync(active, initial.SubmittingSeat, initial, null, 0);
                         if (automation.Status != MultiplayerGameServiceStatus.Success)
                         {
-                            return automation;
+                            this.logger.LogWarning("Multiplayer game {GameId} started with automatic moves pending.", roomId);
                         }
                     }
 
-                    return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Success, active.Room);
+                    return new MultiplayerGameServiceResult(
+                        MultiplayerGameServiceStatus.Success, active.Room,
+                        AutomationPending: active.InitialAutomation?.AutomationPending == true);
                 }
                 finally
                 {

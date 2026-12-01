@@ -41,7 +41,7 @@ and valid `LobbyInvitations:CurrentKeyId` and `LobbyInvitations:Keys:<id>` (base
 at least 32 bytes). Keep old keys while their codes remain reserved or quarantined. Apply all
 multiplayer migrations when using PostgreSQL. Never put keys in source control or logs.
 
-All three endpoints require a validated Supabase bearer token and send `Cache-Control: no-store`.
+All endpoints require a validated Supabase bearer token and send `Cache-Control: no-store`.
 `POST /api/multiplayer/v2/lobbies` creates a four-human lobby and returns `{ lobby, pin, linkToken }`
 with 201 and a member-only Location. The credentials are shown only on issuance; share them privately.
 `POST /api/multiplayer/v2/lobbies/redeem` accepts exactly one of `{"pin":"123456"}` or
@@ -50,16 +50,36 @@ room or seat selection. Invalid, expired and wrong-mode credentials return the s
 lobby returns 409. `GET /api/multiplayer/v2/lobbies/{roomId}` returns 404 for nonmembers or missing
 lobbies. The lobby contains status, caller's host role, human display names (nullable), `isYou`,
 `isHost`, nullable absolute `seat`, `isReady`, bot seat/profile assignments, and the 24-hour
-waiting admission deadline `expiresAt`. It contains no account IDs or invitation credentials.
-Host role is independent of seat. No v2 seat, ready, bot, leave, cancel, rotation or start API
-is exposed yet.
+waiting admission deadline `expiresAt`, and `isGameAvailable` (the game is in this process).
+It contains no account IDs or invitation credentials. Host role is independent of seat.
+
+Authenticated members poll the v2 GET while waiting; no waiting-lobby SignalR subscription is
+provided. The following POSTs under `/api/multiplayer/v2/lobbies/{roomId}` change the lobby:
+
+- `/seat`: `{"seat":"North"}` selects an absolute seat; `{"seat":null}` vacates it.
+- `/ready`: `{"isReady":true}` or `false`. A seated member must unready before changing seats.
+- `/bot`: host supplies `{"seat":"East","profileId":"random"}`; null removes the bot.
+- `/leave`: a guest leaves (204); the host must cancel instead.
+- `/cancel`: host cancels and revokes admission.
+- `/rotate`: host receives `{pin, linkToken}` only on successful invitation regeneration; old
+  credentials immediately stop working.
+- `/start`: host starts a complete, ready lobby with at least two humans. Returns
+  `{lobby, automationPending}`; retries return the already-started lobby. If automation is pending,
+  the start is committed and a member can call the existing gameplay automation resume endpoint.
+
+Nonmembers receive 404; non-host members receive 403 on host-only controls. Invalid inputs return
+400 and rule conflicts return 409. A started game's ID is the lobby ID; its existing seat-scoped
+game snapshot, action and game SignalR subscription endpoints are used unchanged. Games remain
+in-memory and can become unavailable after a restart.
 
 Mandatory process-local fixed-window limits apply before parsing/looking up credentials and are
 independent of the existing global limiter. Under `Multiplayer:V2`, defaults are
 `RedemptionUserPerMinute=5`, `RedemptionUserPerHour=30`, `RedemptionIpPerMinute=30`,
 `RedemptionIpPerHour=120`, with the same defaults for `CreationUserPerMinute`,
 `CreationUserPerHour`, `CreationIpPerMinute` and `CreationIpPerHour`. PIN and link requests share
-redemption budgets. Each limit must be 1–10000; `MaximumPartitions` defaults to 10000 and must
+redemption budgets. All lobby controls share bounded mutation budgets
+`MutationUserPerMinute=60`, `MutationUserPerHour=600`, `MutationIpPerMinute=120`, and
+`MutationIpPerHour=1200`, including rotation. Each limit must be 1–10000; `MaximumPartitions` defaults to 10000 and must
 be 2–100000. At capacity, new partitions fail closed with 429 and `Retry-After`; idle partitions
 are removed at most once per minute after an hour of inactivity. Limits reset on
 restart and are not shared across instances; use a trusted shared edge/distributed limiter for

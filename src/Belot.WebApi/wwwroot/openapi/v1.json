@@ -392,6 +392,105 @@
         }
       }
     },
+    "/api/multiplayer/v2/lobbies/{roomId}/seat": {
+      "post": {
+        "operationId": "selectMultiplayerV2Seat",
+        "summary": "Select or vacate your seat",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2SeatRequest" } } } },
+        "responses": {
+          "200": { "description": "Updated lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" } } } },
+          "400": { "description": "Invalid seat." }, "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "409": { "description": "Seat occupied, member ready or lobby closed." }, "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/{roomId}/ready": {
+      "post": {
+        "operationId": "setMultiplayerV2Ready",
+        "summary": "Set your readiness",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2ReadyRequest" } } } },
+        "responses": {
+          "200": { "description": "Updated lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" } } } },
+          "400": { "description": "Missing readiness." }, "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "409": { "description": "Seat required or lobby closed." }, "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/{roomId}/bot": {
+      "post": {
+        "operationId": "setMultiplayerV2Bot",
+        "summary": "Assign, change or remove a bot",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2BotRequest" } } } },
+        "responses": {
+          "200": { "description": "Updated lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" } } } },
+          "400": { "description": "Invalid seat or profile." }, "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }, "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "409": { "description": "Seat occupied, lobby full or closed." }, "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/{roomId}/leave": {
+      "post": {
+        "operationId": "leaveMultiplayerV2Lobby", "summary": "Leave a waiting lobby",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "204": { "description": "Guest left." }, "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "409": { "description": "Host cannot leave or lobby closed." }, "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/{roomId}/cancel": {
+      "post": {
+        "operationId": "cancelMultiplayerV2Lobby", "summary": "Cancel a waiting lobby",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Cancelled lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "409": { "description": "Lobby closed." }, "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/{roomId}/rotate": {
+      "post": {
+        "operationId": "rotateMultiplayerV2Invitation", "summary": "Regenerate invitation credentials",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "New credentials, shown only to the host.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2InvitationResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "409": { "description": "Admission closed." }, "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "description": "Invitation allocation unavailable." }
+        }
+      }
+    },
+    "/api/multiplayer/v2/lobbies/{roomId}/start": {
+      "post": {
+        "operationId": "startMultiplayerV2Lobby", "summary": "Start a ready lobby",
+        "description": "Host only. A committed start returns 200 even if initial bot automation is pending; use the gameplay automation resume endpoint.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "roomId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Started or already started.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2StartResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }, "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, lobby missing or caller not a member." },
+          "409": { "description": "Lobby cannot start." }, "410": { "description": "Started game no longer available in memory." },
+          "429": { "$ref": "#/components/responses/RateLimited" }, "503": { "description": "Game capacity unavailable." }
+        }
+      }
+    },
     "/api/multiplayer/lobbies": {
       "post": {
         "operationId": "createMultiplayerLobby",
@@ -795,15 +894,42 @@
           "linkToken": { "type": "string" }
         }
       },
+      "MultiplayerV2SeatRequest": {
+        "type": "object", "required": ["seat"],
+        "properties": { "seat": { "type": "string", "nullable": true, "enum": ["South", "East", "North", "West"] } }
+      },
+      "MultiplayerV2ReadyRequest": {
+        "type": "object", "required": ["isReady"],
+        "properties": { "isReady": { "type": "boolean" } }
+      },
+      "MultiplayerV2BotRequest": {
+        "type": "object", "required": ["seat", "profileId"],
+        "properties": {
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "profileId": { "type": "string", "nullable": true, "enum": ["random", "beginner", "skilled", "expert", "master"] }
+        }
+      },
+      "MultiplayerV2InvitationResponse": {
+        "type": "object", "required": ["pin", "linkToken"],
+        "properties": { "pin": { "type": "string" }, "linkToken": { "type": "string" } }
+      },
+      "MultiplayerV2StartResponse": {
+        "type": "object", "required": ["lobby", "automationPending"],
+        "properties": {
+          "lobby": { "$ref": "#/components/schemas/MultiplayerV2LobbyResponse" },
+          "automationPending": { "type": "boolean" }
+        }
+      },
       "MultiplayerV2LobbyResponse": {
         "type": "object",
-        "required": ["roomId", "status", "isHost", "maximumHumanPlayers", "expiresAt", "players", "bots"],
+        "required": ["roomId", "status", "isHost", "maximumHumanPlayers", "expiresAt", "isGameAvailable", "players", "bots"],
         "properties": {
           "roomId": { "type": "string" },
           "status": { "type": "string", "enum": ["WaitingForPlayers", "Starting", "Started", "Cancelled", "Expired"] },
           "isHost": { "type": "boolean" },
           "maximumHumanPlayers": { "type": "integer" },
           "expiresAt": { "type": "string", "format": "date-time", "description": "Waiting-lobby admission deadline." },
+          "isGameAvailable": { "type": "boolean", "description": "Whether the started game is available in this process." },
           "players": { "type": "array", "items": { "$ref": "#/components/schemas/MultiplayerV2MemberResponse" } },
           "bots": { "type": "array", "items": { "$ref": "#/components/schemas/MultiplayerV2BotResponse" } }
         }
