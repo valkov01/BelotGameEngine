@@ -131,6 +131,7 @@ builder.Services.AddRateLimiter(options =>
 });
 builder.Services.AddSingleton<HybridRateLimiter>();
 
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameStore>();
 builder.Services.AddSingleton<GameService>();
 builder.Services.AddSingleton<DebugHandsAccess>();
@@ -201,6 +202,15 @@ builder.Services.AddSingleton<Func<ICoordinatedMultiplayerCompletion>>(services 
         _ => throw new InvalidOperationException("The invitation provider does not support coordinated multiplayer completion."),
     };
 });
+builder.Services.AddOptions<MultiplayerMaintenanceOptions>()
+    .Bind(builder.Configuration.GetSection(MultiplayerMaintenanceOptions.SectionName))
+    .Validate(
+        options => options.Interval >= TimeSpan.FromSeconds(1)
+            && options.Interval <= TimeSpan.FromDays(1)
+            && options.BatchSize is >= 1 and <= PrestartClosurePolicy.MaximumBatchSize,
+        "Multiplayer maintenance bounds are invalid.")
+    .ValidateOnStart();
+builder.Services.AddHostedService<MultiplayerMaintenanceService>();
 builder.Services.AddSingleton<MultiplayerRoomService>();
 builder.Services.AddSingleton<IRoomMembershipService>(services => services.GetRequiredService<MultiplayerRoomService>());
 builder.Services.AddSingleton<ISeatAssignmentService>(services => services.GetRequiredService<MultiplayerRoomService>());

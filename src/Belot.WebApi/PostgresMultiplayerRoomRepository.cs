@@ -12,7 +12,13 @@ internal sealed partial class PostgresMultiplayerRoomRepository : IMultiplayerRo
 {
     private readonly NpgsqlDataSource dataSource;
 
-    public PostgresMultiplayerRoomRepository(NpgsqlDataSource dataSource) => this.dataSource = dataSource;
+    private readonly TimeProvider timeProvider;
+
+    public PostgresMultiplayerRoomRepository(NpgsqlDataSource dataSource, TimeProvider? timeProvider = null)
+    {
+        this.dataSource = dataSource;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+    }
 
     public async ValueTask<MultiplayerRoom> CreateAsync(
         string hostUserId,

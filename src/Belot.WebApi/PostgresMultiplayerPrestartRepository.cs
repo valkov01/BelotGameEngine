@@ -13,7 +13,7 @@ internal sealed partial class PostgresMultiplayerRoomRepository
         CancellationToken cancellationToken)
     {
         MultiplayerPrestartRules.ValidateCreate(hostUserId, maximumHumanPlayers);
-        var now = DateTimeOffset.UtcNow;
+        var now = this.timeProvider.GetUtcNow();
         await using var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var room = await CreatePrestartInTransactionAsync(connection, transaction, hostUserId, maximumHumanPlayers, now, cancellationToken);
@@ -148,7 +148,18 @@ internal sealed partial class PostgresMultiplayerRoomRepository
             return locked;
         }
 
+        if (PrestartInvitationPolicy.IsWaitingDeadlineReached(locked.Room!, this.timeProvider.GetUtcNow()))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
+        }
+
         var result = await ApplyPrestartMutationAsync(connection, transaction, locked.Room!, mutation, cancellationToken);
+        if (result.Status == PrestartRoomStatus.Success
+            && PrestartInvitationPolicy.IsWaitingDeadlineReached(locked.Room!, this.timeProvider.GetUtcNow()))
+        {
+            return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
+        }
+
         await transaction.CommitAsync(cancellationToken);
         return result;
     }

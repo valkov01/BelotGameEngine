@@ -4,9 +4,13 @@ using Belot.Engine.Players;
 
 internal sealed partial class InMemoryMultiplayerRoomRepository
 {
+    private readonly TimeProvider timeProvider;
     private readonly Dictionary<string, PrestartMultiplayerRoom> prestartRooms = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Guid> startAttempts = new(StringComparer.Ordinal);
     private readonly HashSet<string> completedRooms = new(StringComparer.Ordinal);
+
+    public InMemoryMultiplayerRoomRepository(TimeProvider? timeProvider = null) =>
+        this.timeProvider = timeProvider ?? TimeProvider.System;
 
     public ValueTask<PrestartMultiplayerRoom> CreatePrestartAsync(
         string hostUserId,
@@ -17,7 +21,7 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
         MultiplayerPrestartRules.ValidateCreate(hostUserId, maximumHumanPlayers);
         lock (this.sync)
         {
-            var room = this.CreatePrestartLocked(hostUserId, maximumHumanPlayers, DateTimeOffset.UtcNow);
+            var room = this.CreatePrestartLocked(hostUserId, maximumHumanPlayers, this.timeProvider.GetUtcNow());
             return ValueTask.FromResult(room);
         }
     }
@@ -88,7 +92,7 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
                 return new PrestartRoomResult(PrestartRoomStatus.Success, room);
             }
 
-            if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+                if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
             {
                 return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
             }
@@ -327,7 +331,8 @@ internal sealed partial class InMemoryMultiplayerRoomRepository
             return new PrestartRoomResult(PrestartRoomStatus.NotFound);
         }
 
-        if (room.Status != MultiplayerRoomStatus.WaitingForPlayers)
+        if (room.Status != MultiplayerRoomStatus.WaitingForPlayers
+            || PrestartInvitationPolicy.IsWaitingDeadlineReached(room, this.timeProvider.GetUtcNow()))
         {
             return new PrestartRoomResult(PrestartRoomStatus.LobbyClosed);
         }

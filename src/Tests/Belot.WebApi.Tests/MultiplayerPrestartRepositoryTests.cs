@@ -99,12 +99,13 @@ public sealed class MultiplayerPrestartRepositoryTests
             (await first.CompleteStartAsync(legacyRoom.RoomId, "legacy-host", Cancellation)).Status);
         Assert.Null(await first.FindPrestartAsync(legacyRoom.RoomId, Cancellation));
         var completionClock = new CoordinatedMultiplayerStartTests.Clock();
+        var completionRooms = new PostgresMultiplayerRoomRepository(dataSource, completionClock);
         var completionRegistry = new PostgresLobbyInvitationRegistry(
             dataSource, CoordinatedMultiplayerStartTests.Settings(), completionClock.Read, new SecureLobbyInvitationRandom());
         var legacyFinished = CoordinatedMultiplayerCompletionTests.FinishedGame((await first.FindAsync(legacyRoom.RoomId, Cancellation))!);
         Assert.Equal(PrestartRoomStatus.NotFound, await completionRegistry.CompleteAsync(legacyFinished, Cancellation));
         await CoordinatedMultiplayerCompletionTests.ExerciseAsync(
-            first,
+            completionRooms,
             first,
             completionRegistry,
             completionRegistry,
@@ -112,11 +113,12 @@ public sealed class MultiplayerPrestartRepositoryTests
             (host, max) => completionRegistry.CreateMultiplayerAsync(host, max));
         await ExerciseCompletionRollbackAsync(dataSource, first);
         var closureClock = new CoordinatedMultiplayerStartTests.Clock();
+        var closureRooms = new PostgresMultiplayerRoomRepository(dataSource, closureClock);
         var closureRegistry = new PostgresLobbyInvitationRegistry(
             dataSource, CoordinatedMultiplayerStartTests.Settings(), closureClock.Read, new SecureLobbyInvitationRandom());
         Assert.Equal(PrestartRoomStatus.NotFound, (await closureRegistry.CancelAsync(legacyRoom.RoomId, "legacy-host", Cancellation)).Status);
         await CoordinatedMultiplayerClosureTests.ExerciseAsync(
-            first,
+            closureRooms,
             closureRegistry,
             closureRegistry,
             closureRegistry,
@@ -138,9 +140,10 @@ public sealed class MultiplayerPrestartRepositoryTests
         await ExerciseInvitationRedemptionAsync(dataSource, first);
         await ExerciseCoordinatedInvitationsAsync(dataSource, first);
         var clock = new CoordinatedMultiplayerStartTests.Clock();
+        var coordinatedRooms = new PostgresMultiplayerRoomRepository(dataSource, clock);
         var coordinated = new PostgresLobbyInvitationRegistry(dataSource, CoordinatedMultiplayerStartTests.Settings(), clock.Read, new SecureLobbyInvitationRandom());
         await CoordinatedMultiplayerStartTests.ExerciseAsync(
-            first,
+            coordinatedRooms,
             first,
             coordinated,
             coordinated,
@@ -150,16 +153,58 @@ public sealed class MultiplayerPrestartRepositoryTests
             clock);
         await ExerciseStartRollbackAsync(dataSource, first, coordinated);
         var departureClock = new CoordinatedMultiplayerStartTests.Clock();
+        var departureRooms = new PostgresMultiplayerRoomRepository(dataSource, departureClock);
         var departureRegistry = new PostgresLobbyInvitationRegistry(dataSource, CoordinatedMultiplayerStartTests.Settings(), departureClock.Read, new SecureLobbyInvitationRandom());
         await PrestartDepartureTests.ExerciseAsync(
-            first,
-            second,
+            departureRooms,
+            new PostgresMultiplayerRoomRepository(dataSource, departureClock),
             departureRegistry,
             departureRegistry,
             departureRegistry,
             (host, max) => departureRegistry.CreateMultiplayerAsync(host, max),
             (user, credential) => departureRegistry.RedeemMultiplayerAsync(user, credential, true),
             departureClock);
+        var maintenanceClock = new CoordinatedMultiplayerStartTests.Clock();
+        var maintenanceRooms = new PostgresMultiplayerRoomRepository(dataSource, maintenanceClock);
+        var maintenanceRegistry = new PostgresLobbyInvitationRegistry(
+            dataSource, CoordinatedMultiplayerStartTests.Settings(), maintenanceClock.Read, new SecureLobbyInvitationRandom());
+        maintenanceClock.Advance(TimeSpan.FromDays(365));
+        await maintenanceRegistry.ExpireAsync(1000, Cancellation);
+        var crossingRoom = await maintenanceRooms.CreatePrestartAsync("deadline-crossing", 4, Cancellation);
+        maintenanceClock.Advance(TimeSpan.FromHours(24) - TimeSpan.FromTicks(10));
+        var reads = 0;
+        maintenanceClock.OnRead = () =>
+        {
+            if (Interlocked.Increment(ref reads) == 2)
+            {
+                maintenanceClock.Advance(TimeSpan.FromTicks(10));
+            }
+        };
+        try
+        {
+            Assert.Equal(
+                PrestartRoomStatus.LobbyClosed,
+                (await maintenanceRooms.SetPrestartReadyAsync(crossingRoom.RoomId, crossingRoom.HostUserId, true, Cancellation)).Status);
+        }
+        finally
+        {
+            maintenanceClock.OnRead = null;
+        }
+
+        Assert.False((await maintenanceRooms.FindPrestartAsync(crossingRoom.RoomId, Cancellation))!.Members.Single().IsReady);
+        await maintenanceRegistry.ExpireAsync(1000, Cancellation);
+        await MultiplayerMaintenanceTests.ExerciseAsync(
+            maintenanceRooms,
+            maintenanceRegistry,
+            maintenanceRegistry,
+            maintenanceRegistry,
+            maintenanceRegistry,
+            (host, max) => maintenanceRegistry.CreateMultiplayerAsync(host, max),
+            maintenanceClock);
+        var fixedRegistry = new PostgresLobbyInvitationRegistry(
+            dataSource, CoordinatedMultiplayerClosureTests.Settings(), maintenanceClock.Read, new CoordinatedMultiplayerClosureTests.FixedCodeRandom(987654));
+        await MultiplayerMaintenanceTests.ExerciseQuarantineAsync(
+            maintenanceRooms, fixedRegistry, (host, max) => fixedRegistry.CreateMultiplayerAsync(host, max), maintenanceClock);
         Assert.Equal(PrestartRoomStatus.NotFound, (await first.LeaveAsync(legacyRoom.RoomId, "legacy-member", Cancellation)).Status);
 
         await using var verifyConnection = await dataSource.OpenConnectionAsync();

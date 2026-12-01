@@ -97,6 +97,9 @@ internal static class PrestartInvitationPolicy
     public static readonly TimeSpan AdmissionLifetime = TimeSpan.FromHours(24);
     public static readonly TimeSpan CodeReuseQuarantine = TimeSpan.FromMinutes(10);
 
+    public static bool IsWaitingDeadlineReached(PrestartMultiplayerRoom room, DateTimeOffset now) =>
+        now >= room.CreatedAt + AdmissionLifetime;
+
     public static LobbyInvitationRequest Request(PrestartMultiplayerRoom room, DateTimeOffset now) =>
         new(
             LobbyInvitationMode.Multiplayer,

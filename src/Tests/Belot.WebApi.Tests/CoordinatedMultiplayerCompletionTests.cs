@@ -21,7 +21,7 @@ public sealed class CoordinatedMultiplayerCompletionTests
     public async Task InMemoryEngineCompletionReleasesAndRetries()
     {
         var clock = new CoordinatedMultiplayerStartTests.Clock();
-        var rooms = new InMemoryMultiplayerRoomRepository();
+        var rooms = new InMemoryMultiplayerRoomRepository(clock);
         var registry = new InMemoryLobbyInvitationRegistry(
             CoordinatedMultiplayerStartTests.Settings(), clock.Read, new SecureLobbyInvitationRandom());
         var start = new InMemoryCoordinatedMultiplayerStart(registry, rooms);
@@ -33,7 +33,7 @@ public sealed class CoordinatedMultiplayerCompletionTests
             completion,
             registry,
             (host, max) => registry.CreateMultiplayerAsync(rooms, host, max));
-        var fixedRooms = new InMemoryMultiplayerRoomRepository();
+        var fixedRooms = new InMemoryMultiplayerRoomRepository(clock);
         var fixedRegistry = new InMemoryLobbyInvitationRegistry(
             CoordinatedMultiplayerClosureTests.Settings(), clock.Read, new CoordinatedMultiplayerClosureTests.FixedCodeRandom());
         await QuarantineAsync(
@@ -243,7 +243,7 @@ public sealed class CoordinatedMultiplayerCompletionTests
         return new ActiveMultiplayerGame(room.RoomId, room, match, bots, players);
     }
 
-    private static MultiplayerGameActionRequest Action(MultiplayerGameSnapshotDto snapshot, int index) =>
+    internal static MultiplayerGameActionRequest Action(MultiplayerGameSnapshotDto snapshot, int index) =>
         snapshot.State.Decision switch
         {
             "Bid" => new MultiplayerGameActionRequest

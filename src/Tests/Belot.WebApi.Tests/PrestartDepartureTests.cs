@@ -14,7 +14,7 @@ public sealed class PrestartDepartureTests
     public async Task InMemoryDeparture()
     {
         var clock = new CoordinatedMultiplayerStartTests.Clock();
-        var rooms = new InMemoryMultiplayerRoomRepository();
+        var rooms = new InMemoryMultiplayerRoomRepository(clock);
         var invitations = new InMemoryLobbyInvitationRegistry(CoordinatedMultiplayerStartTests.Settings(), clock.Read, new SecureLobbyInvitationRandom());
         await ExerciseAsync(
             rooms,

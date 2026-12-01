@@ -189,6 +189,21 @@ internal sealed class MultiplayerGameStore : IMultiplayerGameRevisionProvider
         }
     }
 
+    internal IReadOnlyList<ActiveMultiplayerGame> PendingCompletionBatch(string? afterGameId, int maximum)
+    {
+        lock (this.sync)
+        {
+            var pending = this.games.Values
+                .Where(game => game.CompletedAtUnixMilliseconds > 0 && game.CompletionReleasePending)
+                .OrderBy(game => game.GameId, StringComparer.Ordinal)
+                .ToArray();
+            return pending.Where(game => string.CompareOrdinal(game.GameId, afterGameId) > 0)
+                .Concat(pending.Where(game => string.CompareOrdinal(game.GameId, afterGameId) <= 0))
+                .Take(maximum)
+                .ToArray();
+        }
+    }
+
     private void RemoveExpiredCompletedGames()
     {
         this.RemoveExpiredCompletedGames(DateTimeOffset.UtcNow);

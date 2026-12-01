@@ -15,7 +15,7 @@ public sealed class CoordinatedMultiplayerClosureTests
     public async Task InMemoryClosurePreservesRunningRoomsAndReleasesWaitingInvitations()
     {
         var clock = new CoordinatedMultiplayerStartTests.Clock();
-        var rooms = new InMemoryMultiplayerRoomRepository();
+        var rooms = new InMemoryMultiplayerRoomRepository(clock);
         var registry = new InMemoryLobbyInvitationRegistry(
             CoordinatedMultiplayerStartTests.Settings(), clock.Read, new SecureLobbyInvitationRandom());
         await ExerciseAsync(
@@ -182,7 +182,7 @@ public sealed class CoordinatedMultiplayerClosureTests
 
     private static async Task QuarantineAsync(CoordinatedMultiplayerStartTests.Clock clock)
     {
-        var rooms = new InMemoryMultiplayerRoomRepository();
+        var rooms = new InMemoryMultiplayerRoomRepository(clock);
         var registry = new InMemoryLobbyInvitationRegistry(Settings(), clock.Read, new FixedCodeRandom());
         var closure = new InMemoryCoordinatedMultiplayerClosure(registry, rooms);
         var original = await registry.CreateMultiplayerAsync(rooms, "host", 4);

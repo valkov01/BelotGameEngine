@@ -20,7 +20,7 @@ public sealed class CoordinatedMultiplayerStartTests
     public async Task InMemoryStartCoordinatesInvitationAndOwnedFailure()
     {
         var clock = new Clock();
-        var rooms = new InMemoryMultiplayerRoomRepository();
+        var rooms = new InMemoryMultiplayerRoomRepository(clock);
         var registry = new InMemoryLobbyInvitationRegistry(Settings(), clock.Read, new SecureLobbyInvitationRandom());
         var coordinator = new InMemoryCoordinatedMultiplayerStart(registry, rooms);
         await ExerciseAsync(
@@ -194,7 +194,7 @@ public sealed class CoordinatedMultiplayerStartTests
     private static ClaimsPrincipal Caller(string userId) =>
         new(new ClaimsIdentity(new[] { new Claim("sub", userId) }, "test"));
 
-    internal sealed class Clock
+    internal sealed class Clock : TimeProvider
     {
         private long ticks = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.Zero).Ticks;
 
@@ -205,6 +205,8 @@ public sealed class CoordinatedMultiplayerStartTests
             this.OnRead?.Invoke();
             return new DateTimeOffset(Interlocked.Read(ref this.ticks), TimeSpan.Zero);
         }
+
+        public override DateTimeOffset GetUtcNow() => this.Read();
 
         public void Advance(TimeSpan duration) => Interlocked.Add(ref this.ticks, duration.Ticks);
     }

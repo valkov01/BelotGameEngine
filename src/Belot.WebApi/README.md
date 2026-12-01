@@ -235,14 +235,22 @@ host, admission deadline, reservation, readiness and seats before marking the ro
 an attempt token. Engine initialization occurs outside storage locks. On success a second coordinated
 transition closes admission and marks the room `Started` together; on failure only the owning attempt
 may restore `WaitingForPlayers`. The code stays reserved during gameplay. An interrupted attempt is
-not reopened automatically. Internal host cancellation and bounded explicit expiration cleanup close
+not reopened automatically. Seat, readiness, bot and departure mutations are rejected at the
+24-hour deadline even before cleanup. Internal host cancellation and expiration cleanup close
 only waiting version-2 lobbies and release their invitations with the 10-minute quarantine starting
-at release. Cleanup has no background worker; starting and started lobbies are never expired by it.
+at release. Starting and started lobbies are never expired by cleanup.
 When the engine finishes a version-2 match, reservation release and its idempotency marker are
 coordinated under the same lock order. A failed release is logged and retried on subsequent
 authenticated game requests; accepted actions and final snapshots remain available, and unresolved
-games are not evicted. There is no background retry or persistence of the in-memory match across
-process restarts. Active-game cancellation remains unimplemented.
+games are not evicted.
+
+Automatic maintenance is opt-in via `Multiplayer:Maintenance:Enabled` (default `false`).
+`Multiplayer:Maintenance:Interval` defaults to `00:01:00` and must be between one second and one day;
+`Multiplayer:Maintenance:BatchSize` defaults to 32 and must be between 1 and 1000. Each non-overlapping
+cycle expires up to that many waiting lobbies and considers up to that many pending game releases,
+rotating through candidates even when a release fails or a game is busy. When disabled, the worker
+does not resolve invitation credentials or access storage. The worker cannot recover in-memory matches
+lost across process restarts. Active-game cancellation remains unimplemented.
 
 ### Example requests
 

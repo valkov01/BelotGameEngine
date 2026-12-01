@@ -16,6 +16,7 @@ internal static class LobbyInvitationServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configuration);
 
+        services.TryAddSingleton(TimeProvider.System);
         services.AddSingleton<IValidateOptions<LobbyInvitationOptions>, LobbyInvitationOptionsValidator>();
         services.AddOptions<LobbyInvitationOptions>()
             .Bind(configuration.GetSection(LobbyInvitationOptions.SectionName))
@@ -33,7 +34,7 @@ internal static class LobbyInvitationServiceCollectionExtensions
         {
             var settings = LobbyInvitationSettings.Create(
                 provider.GetRequiredService<IOptions<LobbyInvitationOptions>>().Value);
-            var utcNow = static () => DateTimeOffset.UtcNow;
+            var utcNow = provider.GetRequiredService<TimeProvider>().GetUtcNow;
             var random = provider.GetRequiredService<ILobbyInvitationRandom>();
             return string.IsNullOrWhiteSpace(postgresConnectionString)
                 ? new InMemoryLobbyInvitationRegistry(settings, utcNow, random)
