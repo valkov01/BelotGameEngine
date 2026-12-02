@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using System.Security.Cryptography;
 
+using Belot.Engine.Players;
 using Belot.WebApi;
 
 using Npgsql;
@@ -869,6 +870,264 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.False(await registry.CompensateTeamMatchAsync(
             exact,
             issued.Invitation.InvitationId));
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamAdmissionSharesCredentialsAndPreservesPrivacyAndReservations()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 301, 302, 303 },
+                initialFillSequence: 100));
+        var created = await new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        Assert.Equal(TeamMatchCreationStatus.Success, created.Status);
+        var invitation = created.Invitation!;
+        var active = await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby!.MatchId);
+        var admission = new TeamMatchCoordinatedAdmissionService(
+            registry,
+            rooms);
+
+        var firstPreview = await admission.PreviewAsync(
+            "preview-user",
+            invitation.Code,
+            isCode: true);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Success,
+            firstPreview.Status);
+        var json = System.Text.Json.JsonSerializer.Serialize(
+            firstPreview.Preview);
+        Assert.DoesNotContain(
+            "preview-user",
+            json,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            invitation.Code!,
+            json,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            invitation.LinkToken!,
+            json,
+            StringComparison.Ordinal);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Forbidden,
+            rooms.Get(created.Lobby.MatchId, "preview-user").Status);
+
+        var reserved = rooms.Reserve(
+            created.Lobby.MatchId,
+            "host",
+            new ReserveTeamMatchSeatRequest(
+                2,
+                PlayerPosition.West,
+                "named-user"));
+        Assert.Equal(TeamMatchLobbyStatus.Success, reserved.Status);
+        var named = await admission.PreviewAsync(
+            "named-user",
+            invitation.LinkToken,
+            isCode: false);
+        Assert.Equal(
+            new[] { new TeamMatchSeatAddress(2, PlayerPosition.West) },
+            named.Preview!.SelectableSeats);
+        var outsider = await admission.AdmitAsync(
+            "outsider",
+            invitation.Code,
+            isCode: true,
+            2,
+            PlayerPosition.West);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Conflict,
+            outsider.Status);
+        var namedAdmission = await admission.AdmitAsync(
+            "named-user",
+            invitation.LinkToken,
+            isCode: false,
+            2,
+            PlayerPosition.West);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Success,
+            namedAdmission.Status);
+
+        var competing = await Task.WhenAll(
+            admission.AdmitAsync(
+                "first",
+                invitation.Code,
+                isCode: true,
+                1,
+                PlayerPosition.East),
+            admission.AdmitAsync(
+                "second",
+                invitation.LinkToken,
+                isCode: false,
+                1,
+                PlayerPosition.East));
+        Assert.Single(
+            competing,
+            result =>
+                result.Status == TeamMatchInvitationAdmissionStatus.Success);
+        Assert.Single(
+            competing,
+            result =>
+                result.Status == TeamMatchInvitationAdmissionStatus.Conflict);
+        var winner = competing.Single(
+            result =>
+                result.Status == TeamMatchInvitationAdmissionStatus.Success);
+        var winnerUser = winner.Preview == competing[0].Preview
+            ? "first"
+            : "second";
+        var repeated = await admission.AdmitAsync(
+            winnerUser,
+            invitation.Code,
+            isCode: true,
+            2,
+            PlayerPosition.North);
+        Assert.Equal(
+            new TeamMatchSeatAddress(1, PlayerPosition.East),
+            repeated.Preview!.YourSeat);
+        Assert.Empty(repeated.Preview.SelectableSeats);
+        var activeAfterAdmission = await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId);
+        Assert.Equal(
+            active,
+            activeAfterAdmission);
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamAdmissionRejectsWrongModeForeignGenerationAndExpiredCredential()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 401, 402, 403, 404 },
+                initialFillSequence: 200));
+        var creation = new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms);
+        var created = await creation.CreateAsync(
+            "host",
+            new CreateTeamMatchRequest());
+        var admission = new TeamMatchCoordinatedAdmissionService(
+            registry,
+            rooms);
+        var wrongMode = await registry.IssueAsync(
+            context.Request(
+                LobbyInvitationMode.Multiplayer,
+                "not-the-team-match"));
+        var wrongModePreview = await admission.PreviewAsync(
+            "guest",
+            wrongMode.Code,
+            isCode: true);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.NotFound,
+            wrongModePreview.Status);
+
+        Assert.True(await registry.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby!.MatchId,
+            LobbyInvitationReleaseReason.Revoked));
+        var foreign = await registry.IssueAsync(
+            context.Request(
+                LobbyInvitationMode.TeamMatch,
+                created.Lobby.MatchId,
+                "foreign-generation"));
+        var foreignAdmission = await admission.AdmitAsync(
+            "guest",
+            foreign.LinkToken,
+            isCode: false,
+            1,
+            PlayerPosition.East);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.NotFound,
+            foreignAdmission.Status);
+
+        var expired = await creation.CreateAsync(
+            "other-host",
+            new CreateTeamMatchRequest());
+        context.Advance(TeamMatchLobbyService.WaitingLifetime);
+        var expiredPreview = await admission.PreviewAsync(
+            "late-guest",
+            expired.Invitation!.Code,
+            isCode: true);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.NotFound,
+            expiredPreview.Status);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Forbidden,
+            rooms.Get(expired.Lobby!.MatchId, "late-guest").Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamAdmissionRechecksDeadlineWhileAdvisoryLockWaitsForMonitor()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        using var admissionLockAttempted = new ManualResetEventSlim();
+        var rooms = new TeamMatchLobbyService(
+            null,
+            (_, _) => new TeamMatchCoreCoordinator(4),
+            timeProvider: new DatabaseClock(context),
+            beforeRegistryAdmissionLock: admissionLockAttempted.Set);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 501 },
+                initialFillSequence: 300));
+        var created = await new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var admission = new TeamMatchCoordinatedAdmissionService(
+            registry,
+            rooms);
+        var roomMonitor = typeof(TeamMatchLobbyService)
+            .GetField(
+                "gate",
+                BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(rooms)!;
+        using var monitorHeld = new ManualResetEventSlim();
+        using var releaseMonitor = new ManualResetEventSlim();
+        var blocker = Task.Run(() =>
+        {
+            lock (roomMonitor)
+            {
+                monitorHeld.Set();
+                if (!releaseMonitor.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException(
+                        "Team Match monitor was not released.");
+                }
+            }
+        });
+
+        Task<TeamMatchInvitationAdmissionResult>? admitting = null;
+        try
+        {
+            Assert.True(monitorHeld.Wait(TimeSpan.FromSeconds(10)));
+            admitting = admission.AdmitAsync(
+                "guest",
+                created.Invitation!.Code,
+                isCode: true,
+                1,
+                PlayerPosition.East);
+            Assert.True(admissionLockAttempted.Wait(
+                TimeSpan.FromSeconds(10)));
+            context.Advance(TeamMatchLobbyService.WaitingLifetime);
+        }
+        finally
+        {
+            releaseMonitor.Set();
+        }
+
+        await blocker;
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.NotFound,
+            (await admitting!).Status);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Forbidden,
+            rooms.Get(created.Lobby!.MatchId, "guest").Status);
     }
 
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)

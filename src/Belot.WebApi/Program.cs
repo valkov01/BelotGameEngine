@@ -240,6 +240,7 @@ builder.Services
     .ValidateOnStart();
 builder.Services.AddSingleton<TeamMatchLobbyService>();
 builder.Services.AddSingleton<TeamMatchCoordinatedCreationService>();
+builder.Services.AddSingleton<TeamMatchCoordinatedAdmissionService>();
 builder.Services.AddHostedService<TeamMatchBotAutomationService>();
 
 var app = builder.Build();

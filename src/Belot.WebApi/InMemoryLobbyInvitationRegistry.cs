@@ -1,5 +1,7 @@
 ﻿namespace Belot.WebApi;
 
+using Belot.Engine.Players;
+
 /// <summary>Thread-safe process-local invitation registry. A database-backed implementation may replace this store.</summary>
 internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
 {
@@ -361,6 +363,79 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<TeamMatchInvitationAdmissionResult> PreviewTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string userId,
+        string? credential,
+        bool isCode,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            var resolution = this.ResolveCredential(credential, isCode);
+            if (resolution.Status != LobbyInvitationResolveStatus.Resolved
+                || resolution.Invitation?.Mode != LobbyInvitationMode.TeamMatch)
+            {
+                return Task.FromResult(new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.NotFound));
+            }
+
+            var invitation = resolution.Invitation;
+            return Task.FromResult(rooms.PreviewRegistryManagedV2(
+                invitation,
+                userId,
+                () => this.IsCurrentTeamMatchCredential(
+                    invitation,
+                    credential,
+                    isCode)));
+        }
+    }
+
+    internal Task<TeamMatchInvitationAdmissionResult> AdmitTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string userId,
+        string? credential,
+        bool isCode,
+        int table,
+        PlayerPosition seat,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        if (!TeamMatchLobbyService.IsValidSeat(table, seat))
+        {
+            return Task.FromResult(new TeamMatchInvitationAdmissionResult(
+                TeamMatchInvitationAdmissionStatus.Invalid,
+                Error: "Choose a valid table and compass seat."));
+        }
+
+        lock (this.gate)
+        {
+            var resolution = this.ResolveCredential(credential, isCode);
+            if (resolution.Status != LobbyInvitationResolveStatus.Resolved
+                || resolution.Invitation?.Mode != LobbyInvitationMode.TeamMatch)
+            {
+                return Task.FromResult(new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.NotFound));
+            }
+
+            var invitation = resolution.Invitation;
+            return Task.FromResult(rooms.AdmitRegistryManagedV2(
+                invitation,
+                userId,
+                table,
+                seat,
+                () => this.IsCurrentTeamMatchCredential(
+                    invitation,
+                    credential,
+                    isCode)));
+        }
+    }
+
     public Task<LobbyInvitationRecord?> FindActiveAsync(
         LobbyInvitationMode mode,
         string targetId,
@@ -486,6 +561,27 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
 
     private LobbyInvitationResolution ResolveCredential(string? credential, bool isCode) =>
         isCode ? this.ResolveByCode(credential) : this.ResolveByLinkToken(credential);
+
+    private bool IsCurrentTeamMatchCredential(
+        LobbyInvitationRecord expected,
+        string? credential,
+        bool isCode)
+    {
+        var current = this.ResolveCredential(credential, isCode);
+        return current.Status == LobbyInvitationResolveStatus.Resolved
+            && current.Invitation is { } invitation
+            && invitation.InvitationId == expected.InvitationId
+            && invitation.Mode == LobbyInvitationMode.TeamMatch
+            && string.Equals(
+                invitation.TargetId,
+                expected.TargetId,
+                StringComparison.Ordinal)
+            && string.Equals(
+                invitation.OwnerGeneration,
+                expected.OwnerGeneration,
+                StringComparison.Ordinal)
+            && invitation.AdmissionExpiresAt == expected.AdmissionExpiresAt;
+    }
 
     private LobbyInvitationResolution ResolveByLinkToken(string? linkToken)
     {

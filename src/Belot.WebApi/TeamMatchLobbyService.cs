@@ -174,6 +174,8 @@ internal sealed partial class TeamMatchLobbyService
 
     private readonly Action<TeamMatchCreationCandidate>? beforeRegistryPublication;
 
+    private readonly Action? beforeRegistryAdmissionLock;
+
     private int automationScanCursor;
 
     private long nextAutomationLease;
@@ -199,7 +201,8 @@ internal sealed partial class TeamMatchLobbyService
         Func<int, bool, TeamMatchCoreCoordinator> createGame,
         Func<string, IPlayer>? createBot = null,
         TimeProvider? timeProvider = null,
-        Action<TeamMatchCreationCandidate>? beforeRegistryPublication = null)
+        Action<TeamMatchCreationCandidate>? beforeRegistryPublication = null,
+        Action? beforeRegistryAdmissionLock = null)
     {
         this.publicEventCapacity = Math.Clamp(
             configuration?.GetValue("TeamMatch:PublicEventsPerTable", 512) ?? 512,
@@ -215,6 +218,7 @@ internal sealed partial class TeamMatchLobbyService
         this.createBot = createBot ?? BotProfiles.Create;
         this.timeProvider = timeProvider ?? TimeProvider.System;
         this.beforeRegistryPublication = beforeRegistryPublication;
+        this.beforeRegistryAdmissionLock = beforeRegistryAdmissionLock;
     }
 
     private sealed class SeatState
@@ -386,6 +390,85 @@ internal sealed partial class TeamMatchLobbyService
             return this.stagedCreations.TryGetValue(candidate.AttemptId, out var owned)
                 && ReferenceEquals(owned, candidate)
                 && this.stagedCreations.Remove(candidate.AttemptId);
+        }
+    }
+
+    internal TeamMatchInvitationAdmissionResult PreviewRegistryManagedV2(
+        LobbyInvitationRecord invitation,
+        string userId,
+        Func<bool>? revalidateInvitation = null)
+    {
+        ArgumentNullException.ThrowIfNull(invitation);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            var room = this.Find(invitation.TargetId);
+            return this.ValidateRegistryManagedAdmission(room, invitation, revalidateInvitation)
+                ? new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.Success,
+                    BuildSeatPreview(room!, userId))
+                : new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.NotFound);
+        }
+    }
+
+    internal TeamMatchInvitationAdmissionResult AdmitRegistryManagedV2(
+        LobbyInvitationRecord invitation,
+        string userId,
+        int table,
+        PlayerPosition seat,
+        Func<bool>? revalidateInvitation = null)
+    {
+        ArgumentNullException.ThrowIfNull(invitation);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        if (!IsValidSeat(table, seat))
+        {
+            return new TeamMatchInvitationAdmissionResult(
+                TeamMatchInvitationAdmissionStatus.Invalid,
+                Error: "Choose a valid table and compass seat.");
+        }
+
+        this.beforeRegistryAdmissionLock?.Invoke();
+        lock (this.gate)
+        {
+            var room = this.Find(invitation.TargetId);
+            if (!this.ValidateRegistryManagedAdmission(room, invitation, revalidateInvitation))
+            {
+                return new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.NotFound);
+            }
+
+            var existing = room!.Seats.FirstOrDefault(candidate =>
+                string.Equals(candidate.UserId, userId, StringComparison.Ordinal));
+            if (existing is not null)
+            {
+                return new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.Success,
+                    BuildSeatPreview(room, userId));
+            }
+
+            var target = FindSeat(room, table, seat)!;
+            var ownReservation = room.Seats.FirstOrDefault(candidate =>
+                string.Equals(candidate.ReservedUserId, userId, StringComparison.Ordinal));
+            if (target.UserId != null
+                || target.BotProfileId != null
+                || (target.ReservedUserId != null
+                    && !string.Equals(
+                        target.ReservedUserId,
+                        userId,
+                        StringComparison.Ordinal))
+                || (ownReservation != null && !ReferenceEquals(ownReservation, target)))
+            {
+                return new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.Conflict,
+                    Error: "That seat is unavailable or reserved for a different account.");
+            }
+
+            target.UserId = userId;
+            target.ReservedUserId = null;
+            return new TeamMatchInvitationAdmissionResult(
+                TeamMatchInvitationAdmissionStatus.Success,
+                BuildSeatPreview(room, userId));
         }
     }
 
@@ -1057,6 +1140,89 @@ internal sealed partial class TeamMatchLobbyService
             seats);
     }
 
+    private bool ValidateRegistryManagedAdmission(
+        RoomState? room,
+        LobbyInvitationRecord invitation,
+        Func<bool>? revalidateInvitation)
+    {
+        if (room is null
+            || invitation.Mode != LobbyInvitationMode.TeamMatch
+            || !string.Equals(
+                invitation.TargetId,
+                room.Id,
+                StringComparison.Ordinal)
+            || invitation.OwnerGeneration is null
+            || !string.Equals(
+                invitation.OwnerGeneration,
+                room.InvitationOwnerGeneration,
+                StringComparison.Ordinal)
+            || !room.RegistryManaged
+            || room.LifecycleVersion != TeamMatchLobbyLifecycleVersion.V2
+            || room.LifecycleState != TeamMatchLobbyLifecycleState.Waiting
+            || room.Game != null
+            || room.InvitationId != invitation.InvitationId
+            || room.WaitingDeadlineAt != invitation.AdmissionExpiresAt
+            || invitation.ReservationExpiresAt is not null)
+        {
+            return false;
+        }
+
+        // This clock read is deliberately after the Team Match monitor is acquired.
+        var now = this.timeProvider.GetUtcNow();
+        return now < room.WaitingDeadlineAt
+            && invitation.IsAdmissionOpen(now)
+            && (revalidateInvitation?.Invoke() ?? true);
+    }
+
+    private static TeamMatchSeatPreview BuildSeatPreview(
+        RoomState room,
+        string userId)
+    {
+        var occupied = room.Seats.FirstOrDefault(seat =>
+            string.Equals(seat.UserId, userId, StringComparison.Ordinal));
+        if (occupied is not null)
+        {
+            return new TeamMatchSeatPreview(
+                room.Id,
+                Array.Empty<TeamMatchSeatAddress>(),
+                null,
+                new TeamMatchSeatAddress(occupied.Table, occupied.Position));
+        }
+
+        var reservation = room.Seats.FirstOrDefault(seat =>
+            string.Equals(
+                seat.ReservedUserId,
+                userId,
+                StringComparison.Ordinal));
+        var selectable = reservation is not null
+            ? IsEmpty(reservation)
+                ? new[]
+                {
+                    new TeamMatchSeatAddress(
+                        reservation.Table,
+                        reservation.Position),
+                }
+                : Array.Empty<TeamMatchSeatAddress>()
+            : room.Seats
+                .Where(IsEmpty)
+                .Where(seat => seat.ReservedUserId is null)
+                .Select(seat =>
+                    new TeamMatchSeatAddress(seat.Table, seat.Position))
+                .ToArray();
+        return new TeamMatchSeatPreview(
+            room.Id,
+            selectable,
+            reservation is null
+                ? null
+                : new TeamMatchSeatAddress(
+                    reservation.Table,
+                    reservation.Position),
+            null);
+    }
+
+    private static bool IsEmpty(SeatState seat) =>
+        seat.UserId is null && seat.BotProfileId is null;
+
     private string? PrestartMutationError(RoomState room)
     {
         if (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
@@ -1130,9 +1296,12 @@ internal sealed partial class TeamMatchLobbyService
         game.SetHumanSeats(2, tableTwo);
     }
 
-    private static bool ValidSeat(int table, PlayerPosition compass) =>
+    internal static bool IsValidSeat(int table, PlayerPosition compass) =>
         (table == 1 || table == 2)
         && compass is PlayerPosition.South or PlayerPosition.East or PlayerPosition.North or PlayerPosition.West;
+
+    private static bool ValidSeat(int table, PlayerPosition compass) =>
+        IsValidSeat(table, compass);
 
     private static bool ValidOptionalText(string? value, int maxLength) =>
         value == null || value.Length <= maxLength;

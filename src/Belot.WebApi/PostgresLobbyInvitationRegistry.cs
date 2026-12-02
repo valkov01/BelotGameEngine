@@ -4,6 +4,8 @@ using System.Data;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 
+using Belot.Engine.Players;
+
 using Npgsql;
 using NpgsqlTypes;
 
@@ -1115,6 +1117,79 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             return result;
         });
 
+    internal Task<TeamMatchInvitationAdmissionResult> PreviewTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string userId,
+        string? credential,
+        bool isCode,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(rooms);
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            var resolution = await this.ResolveInTransactionAsync(
+                session.Connection,
+                session.Transaction,
+                credential,
+                isCode,
+                cancellationToken);
+            if (resolution.Status != LobbyInvitationResolveStatus.Resolved
+                || resolution.Invitation?.Mode != LobbyInvitationMode.TeamMatch)
+            {
+                return new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.NotFound);
+            }
+
+            // The read-only transaction retains the registry advisory lock until
+            // this synchronous room operation releases the Team Match monitor.
+            return rooms.PreviewRegistryManagedV2(
+                resolution.Invitation,
+                userId);
+        });
+
+    internal Task<TeamMatchInvitationAdmissionResult> AdmitTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string userId,
+        string? credential,
+        bool isCode,
+        int table,
+        PlayerPosition seat,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(rooms);
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            if (!TeamMatchLobbyService.IsValidSeat(table, seat))
+            {
+                return new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.Invalid,
+                    Error: "Choose a valid table and compass seat.");
+            }
+
+            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
+            var resolution = await this.ResolveInTransactionAsync(
+                session.Connection,
+                session.Transaction,
+                credential,
+                isCode,
+                cancellationToken);
+            if (resolution.Status != LobbyInvitationResolveStatus.Resolved
+                || resolution.Invitation?.Mode != LobbyInvitationMode.TeamMatch)
+            {
+                return new TeamMatchInvitationAdmissionResult(
+                    TeamMatchInvitationAdmissionStatus.NotFound);
+            }
+
+            // Disposal ends the transaction and releases the advisory lock. No
+            // registry row is mutated by preview or ordinary admission.
+            return rooms.AdmitRegistryManagedV2(
+                resolution.Invitation,
+                userId,
+                table,
+                seat);
+        });
+
     public Task<LobbyInvitationRecord?> FindActiveAsync(
         LobbyInvitationMode mode,
         string targetId,
@@ -1700,8 +1775,36 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
         public async ValueTask DisposeAsync()
         {
-            await this.Transaction.DisposeAsync();
-            await this.Connection.DisposeAsync();
+            Exception? transactionFailure = null;
+            try
+            {
+                await this.Transaction.DisposeAsync();
+            }
+            catch (Exception failure)
+            {
+                transactionFailure = failure;
+            }
+
+            try
+            {
+                await this.Connection.DisposeAsync();
+            }
+            catch (Exception connectionFailure)
+            {
+                if (transactionFailure is not null)
+                {
+                    throw new AggregateException(
+                        transactionFailure,
+                        connectionFailure);
+                }
+
+                throw;
+            }
+
+            if (transactionFailure is not null)
+            {
+                ExceptionDispatchInfo.Capture(transactionFailure).Throw();
+            }
         }
     }
 }
