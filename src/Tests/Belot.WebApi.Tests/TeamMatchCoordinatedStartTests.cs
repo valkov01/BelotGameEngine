@@ -97,6 +97,21 @@ public sealed class TeamMatchCoordinatedStartTests
                 expiredReady.Lobby!.MatchId,
                 "host")).Status);
 
+        var closed = new Fixture(206);
+        var closedReady = await closed.CreateReadyAsync("host");
+        await closed.Registry.CloseAdmissionAsync(
+            LobbyInvitationMode.TeamMatch,
+            closedReady.Lobby!.MatchId);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Conflict,
+            (await closed.Start.StartAsync(
+                closedReady.Lobby.MatchId,
+                "host")).Status);
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Waiting,
+            closed.Rooms.GetLifecycleStateForAudit(
+                closedReady.Lobby.MatchId));
+
         var capacity = new Fixture(204, 205, 1);
         var first = await capacity.CreateReadyAsync("first-host");
         Assert.Equal(

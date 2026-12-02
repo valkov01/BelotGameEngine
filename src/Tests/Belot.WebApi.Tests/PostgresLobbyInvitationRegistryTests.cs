@@ -2553,6 +2553,159 @@ public sealed class PostgresLobbyInvitationRegistryTests
     }
 
     [PostgresInvitationFact]
+    public async Task CoordinatedTeamStartRepeatedReconciliationReusesOriginalCandidate()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var constructions = 0;
+        var rooms = new TeamMatchLobbyService(
+                null,
+                (_, _) =>
+                {
+                    Interlocked.Increment(ref constructions);
+                    return new TeamMatchCoreCoordinator(4, 41);
+                },
+                timeProvider: new DatabaseClock(context));
+        var creation = context.CreateRegistry(
+                new DeterministicRandom(
+                    new[] { 849 },
+                    initialFillSequence: 920));
+        var created = await CreateReadyRegistryManagedTeamAsync(
+                creation,
+                rooms,
+                "host");
+        var reconcileCalls = 0;
+        var first = context.CreateRegistry(
+                new DeterministicRandom(Array.Empty<int>()),
+                commit: async (transaction, cancellationToken) =>
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                    throw new InvalidOperationException(
+                        "acknowledgement lost");
+                },
+                beforeTeamMatchStartReconcile: (_, _) =>
+                {
+                    Interlocked.Increment(ref reconcileCalls);
+                    throw new InvalidOperationException(
+                        "reconciliation unavailable");
+                });
+
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+                () => new TeamMatchCoordinatedStartService(
+                    first,
+                    rooms).StartAsync(
+                        created.Lobby!.MatchId,
+                        "host"));
+        Assert.Equal(1, constructions);
+        Assert.Null(rooms.GetCoordinatorForAudit(
+                created.Lobby.MatchId));
+
+        var second = context.CreateRegistry(
+                new DeterministicRandom(Array.Empty<int>()),
+                beforeTeamMatchStartReconcile: (_, _) =>
+                    throw new InvalidOperationException(
+                        "still unavailable"));
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+                () => new TeamMatchCoordinatedStartService(
+                    second,
+                    rooms).StartAsync(
+                        created.Lobby.MatchId,
+                        "host"));
+        Assert.Equal(1, constructions);
+
+        var recovery = context.CreateRegistry(
+                new DeterministicRandom(Array.Empty<int>()));
+        var result = await new TeamMatchCoordinatedStartService(
+                recovery,
+                rooms).StartAsync(
+                    created.Lobby.MatchId,
+                    "host");
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            result.Status);
+        Assert.Equal(1, constructions);
+        Assert.NotNull(rooms.GetCoordinatorForAudit(
+                created.Lobby.MatchId));
+    }
+
+    [PostgresInvitationFact]
+    public async Task CoordinatedTeamStartFreshClosedAndUnexpectedIdentityAreRejected()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creation = context.CreateRegistry(
+                new DeterministicRandom(
+                    new[] { 850 },
+                    initialFillSequence: 930));
+        var created = await CreateReadyRegistryManagedTeamAsync(
+                creation,
+                rooms,
+                "host");
+        await creation.CloseAdmissionAsync(
+                LobbyInvitationMode.TeamMatch,
+                created.Lobby!.MatchId);
+
+        var fresh = await new TeamMatchCoordinatedStartService(
+                creation,
+                rooms).StartAsync(
+                    created.Lobby.MatchId,
+                    "host");
+        Assert.Equal(TeamMatchLobbyStatus.Conflict, fresh.Status);
+        Assert.Null(rooms.GetCoordinatorForAudit(
+                created.Lobby.MatchId));
+
+        var unresolvedRooms = CreateTeamRooms(context);
+        var unresolvedCreation = context.CreateRegistry(
+                new DeterministicRandom(
+                    new[] { 853 },
+                    initialFillSequence: 940));
+        var unresolved = await CreateReadyRegistryManagedTeamAsync(
+                unresolvedCreation,
+                unresolvedRooms,
+                "host");
+        var lost = context.CreateRegistry(
+                new DeterministicRandom(Array.Empty<int>()),
+                commit: async (transaction, cancellationToken) =>
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                    throw new InvalidOperationException(
+                        "ack lost");
+                },
+                beforeTeamMatchStartReconcile: (_, _) =>
+                    throw new InvalidOperationException(
+                        "unavailable"));
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+                () => new TeamMatchCoordinatedStartService(
+                    lost,
+                    unresolvedRooms).StartAsync(
+                        unresolved.Lobby!.MatchId,
+                        "host"));
+
+        var unexpectedRegistry = context.CreateRegistry(
+                new DeterministicRandom(new[] { 854 }));
+        await unresolvedCreation.ReleaseAsync(
+                LobbyInvitationMode.TeamMatch,
+                unresolved.Lobby.MatchId,
+                LobbyInvitationReleaseReason.Revoked);
+        var foreign = await unexpectedRegistry.IssueAsync(
+                new LobbyInvitationRequest(
+                    LobbyInvitationMode.TeamMatch,
+                    unresolved.Lobby.MatchId,
+                    "unexpected-generation"));
+        Assert.True(foreign.IsIssued);
+        var unexpected =
+                await new TeamMatchCoordinatedStartService(
+                    unexpectedRegistry,
+                    unresolvedRooms).StartAsync(
+                        unresolved.Lobby.MatchId,
+                        "host");
+        Assert.Equal(
+                TeamMatchLobbyStatus.Conflict,
+                unexpected.Status);
+        Assert.Null(unresolvedRooms.GetCoordinatorForAudit(
+                unresolved.Lobby.MatchId));
+    }
+
+    [PostgresInvitationFact]
     public async Task CoordinatedTeamStartRejectsInvalidUnreadyExpiredAndCapacityStates()
     {
         await using var context = await TestDatabase.CreateAsync();
@@ -2824,7 +2977,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
             Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose = null,
             Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit = null,
             Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null,
-            Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation = null)
+            Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation = null,
+            Func<TeamMatchStartLease, CancellationToken, Task>? beforeTeamMatchStartReconcile = null)
         {
             if (settings is null && maxAllocationAttempts is not null)
             {
@@ -2849,7 +3003,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 afterTransactionDispose,
                 afterTeamMatchRotationCommit,
                 beforeTeamMatchRotationReconcile,
-                beforeTeamMatchRotationOperation);
+                beforeTeamMatchRotationOperation,
+                beforeTeamMatchStartReconcile);
         }
 
         public LobbyInvitationRequest Request(

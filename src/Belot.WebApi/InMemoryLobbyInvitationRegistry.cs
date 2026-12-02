@@ -539,6 +539,8 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
 
             var lease = begin.Lease!;
             TeamMatchStartCandidate? candidate = null;
+            var registryConfirmed = false;
+            var unresolved = false;
             try
             {
                 try
@@ -563,6 +565,35 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                     LobbyInvitationMode.TeamMatch,
                     matchId);
                 var now = this.GetCurrentTime();
+                if (lease.IsRecovery
+                    && this.activeByTarget.TryGetValue(
+                        key,
+                        out var closedId)
+                    && this.invitations.TryGetValue(
+                        closedId,
+                        out var closed)
+                    && closedId == lease.InvitationId
+                    && closed.Record.Mode == LobbyInvitationMode.TeamMatch
+                    && closed.Record.TargetId == matchId
+                    && closed.Record.OwnerGeneration == lease.OwnerGeneration
+                    && closed.Record.AdmissionExpiresAt
+                        == lease.WaitingDeadlineAt
+                    && closed.Record.AdmissionClosedAt is not null
+                    && closed.Record.ReservationExpiresAt is null)
+                {
+                    registryConfirmed = true;
+                    var recovered = rooms.PublishStarted(lease);
+                    if (recovered.Status
+                        != TeamMatchLobbyStatus.Success)
+                    {
+                        unresolved = true;
+                        throw new InvalidOperationException(
+                            "The Team Match start recovery could not be published.");
+                    }
+
+                    return Task.FromResult(recovered);
+                }
+
                 if (now >= lease.WaitingDeadlineAt
                     || lease.InvitationId is null
                     || lease.OwnerGeneration is null
@@ -593,10 +624,12 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 {
                     AdmissionClosedAt = now,
                 };
+                registryConfirmed = true;
                 var published = rooms.PublishStarted(lease);
                 if (published.Status
                     != TeamMatchLobbyStatus.Success)
                 {
+                    unresolved = true;
                     throw new InvalidOperationException(
                         "The Team Match start could not be published.");
                 }
@@ -605,7 +638,15 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
             }
             catch
             {
-                rooms.RollbackStart(lease);
+                if (!registryConfirmed && !unresolved)
+                {
+                    rooms.RollbackStart(lease);
+                }
+                else if (unresolved)
+                {
+                    rooms.MarkStartUnresolved(lease);
+                }
+
                 throw;
             }
         }

@@ -140,7 +140,8 @@ internal sealed record TeamMatchStartLease(
     Guid? InvitationId = null,
     string? OwnerGeneration = null,
     DateTimeOffset? WaitingDeadlineAt = null,
-    Guid? ExecutionId = null)
+    Guid? ExecutionId = null,
+    bool IsRecovery = false)
 {
     public override string ToString() => nameof(TeamMatchStartLease);
 }
@@ -1265,7 +1266,8 @@ internal sealed partial class TeamMatchLobbyService
                     ExistingStartLease(
                         match,
                         match.StartAttemptId.Value,
-                        executionId));
+                        executionId,
+                        isRecovery: true));
             }
 
             if (match.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
@@ -1413,7 +1415,9 @@ internal sealed partial class TeamMatchLobbyService
         {
             var match = this.Find(lease.MatchId);
             if (match is null
-                || !OwnsStartAttempt(match, lease)
+                || match.StartAttemptId != lease.AttemptId
+                || match.StartExecutionId != lease.ExecutionId
+                || match.HostId != lease.HostUserId
                 || match.PendingGame is null
                 || match.PendingActions is null)
             {
@@ -1806,7 +1810,8 @@ internal sealed partial class TeamMatchLobbyService
     private static TeamMatchStartLease ExistingStartLease(
         RoomState room,
         Guid attemptId,
-        Guid executionId) =>
+        Guid executionId,
+        bool isRecovery) =>
         new(
             room.Id,
             room.HostId,
@@ -1823,7 +1828,8 @@ internal sealed partial class TeamMatchLobbyService
             room.InvitationId,
             room.InvitationOwnerGeneration,
             room.WaitingDeadlineAt,
-            executionId);
+            executionId,
+            isRecovery);
 
     private static void ConfigureHumanSeats(
         TeamMatchCoreCoordinator game,

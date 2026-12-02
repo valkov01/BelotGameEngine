@@ -27,6 +27,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     private readonly Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit;
     private readonly Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile;
     private readonly Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation;
+    private readonly Func<TeamMatchStartLease, CancellationToken, Task>? beforeTeamMatchStartReconcile;
     private readonly ILogger<PostgresLobbyInvitationRegistry>? logger;
     private readonly object compensationGate = new();
     private readonly Dictionary<Guid, TeamMatchCompensationEntry> pendingCompensations = new();
@@ -42,6 +43,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit = null,
         Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null,
         Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation = null,
+        Func<TeamMatchStartLease, CancellationToken, Task>? beforeTeamMatchStartReconcile = null,
         ILogger<PostgresLobbyInvitationRegistry>? logger = null)
     {
         this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
@@ -54,6 +56,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         this.afterTeamMatchRotationCommit = afterTeamMatchRotationCommit;
         this.beforeTeamMatchRotationReconcile = beforeTeamMatchRotationReconcile;
         this.beforeTeamMatchRotationOperation = beforeTeamMatchRotationOperation;
+        this.beforeTeamMatchStartReconcile = beforeTeamMatchStartReconcile;
         this.logger = logger;
     }
 
@@ -1632,6 +1635,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             var registryConfirmed = false;
             var published = false;
             var unresolved = false;
+            var recoveryAdmitted = false;
+            var commitAttempted = false;
             Exception? operationFailure = null;
             try
             {
@@ -1644,6 +1649,15 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 }
 
                 lease = begin.Lease!;
+                recoveryAdmitted = lease.IsRecovery;
+                if (recoveryAdmitted
+                    && this.beforeTeamMatchStartReconcile is not null)
+                {
+                    await this.beforeTeamMatchStartReconcile(
+                        lease,
+                        cancellationToken);
+                }
+
                 TeamMatchStartCandidate? candidate;
                 try
                 {
@@ -1671,7 +1685,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     cancellationToken);
                 if (!MatchesTeamMatchStart(invitation, lease, now))
                 {
-                    if (MatchesClosedTeamMatchStart(
+                    if (recoveryAdmitted
+                        && MatchesClosedTeamMatchStart(
                             invitation,
                             lease))
                     {
@@ -1695,6 +1710,15 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         Error: "The Team Match invitation is unavailable for start.");
                 }
 
+                now = this.GetCurrentTime();
+                if (now >= lease.WaitingDeadlineAt)
+                {
+                    rooms.RollbackStart(lease);
+                    return new TeamMatchLobbyResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "The Team Match admission deadline has elapsed.");
+                }
+
                 await CloseTeamMatchAdmissionAsync(
                     session.Connection,
                     session.Transaction,
@@ -1703,6 +1727,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     cancellationToken);
                 try
                 {
+                    commitAttempted = true;
                     await (this.commit is null
                         ? session.Transaction.CommitAsync(
                             cancellationToken)
@@ -1714,6 +1739,22 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 {
                     await DisposeRotationSessionAsync(session);
                     session = null!;
+                    if (this.beforeTeamMatchStartReconcile is not null)
+                    {
+                        try
+                        {
+                            await this.beforeTeamMatchStartReconcile(
+                                lease,
+                                CancellationToken.None);
+                        }
+                        catch
+                        {
+                            unresolved = true;
+                            throw new LobbyInvitationStorageException(
+                                "The Team Match start outcome is unresolved.");
+                        }
+                    }
+
                     LobbyInvitationRecord? current;
                     try
                     {
@@ -1730,7 +1771,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
                     if (MatchesClosedTeamMatchStart(
                             current,
-                            lease))
+                            lease)
+                        && (commitAttempted || recoveryAdmitted))
                     {
                         registryConfirmed = true;
                         var publication = rooms.PublishStarted(lease);
@@ -1777,6 +1819,16 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             catch (Exception failure)
             {
                 operationFailure = failure;
+                if (recoveryAdmitted)
+                {
+                    unresolved = true;
+                    if (failure is not LobbyInvitationStorageException)
+                    {
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match start recovery could not be reconciled.");
+                    }
+                }
+
                 throw;
             }
             finally
