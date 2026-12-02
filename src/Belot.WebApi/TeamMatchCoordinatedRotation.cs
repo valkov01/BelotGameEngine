@@ -16,6 +16,7 @@ internal sealed record TeamMatchInvitationRotationLease(
     string OwnerGeneration,
     Guid InvitationId,
     Guid AttemptId,
+    Guid ExecutionId,
     DateTimeOffset WaitingDeadlineAt,
     Guid? CandidateInvitationId = null)
 {

@@ -1849,6 +1849,14 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 "host");
         var issued = await committed.Task.WaitAsync(
             TimeSpan.FromSeconds(10));
+        var outsider = await new TeamMatchCoordinatedRotationService(
+            rotationRegistry,
+            rooms).RotateAsync(
+                created.Lobby.MatchId,
+                "outsider");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Forbidden,
+            outsider.Status);
         var competing = await new TeamMatchCoordinatedRotationService(
             rotationRegistry,
             rooms).RotateAsync(
@@ -1890,6 +1898,63 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Equal(
             TeamMatchInvitationRotationStatus.Success,
             fresh.Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamRotationStaleExecutionCannotModifyRecoveryOwner()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 781 },
+                initialFillSequence: 810));
+        var created = await new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+
+        var original = rooms.BeginRegistryManagedV2Rotation(
+            created.Lobby!.MatchId,
+            "host");
+        var originalLease = original.Lease!;
+        var candidateId = Guid.NewGuid();
+        Assert.True(rooms.PublishRegistryManagedV2RotationCandidate(
+            originalLease,
+            candidateId));
+        Assert.True(rooms.MarkRegistryManagedV2RotationUnresolved(
+            originalLease));
+        Assert.True(rooms.RelinquishRegistryManagedV2RotationExecution(
+            originalLease));
+
+        var recovery = rooms.BeginRegistryManagedV2Rotation(
+            created.Lobby.MatchId,
+            "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            recovery.Status);
+        var recoveryLease = recovery.Lease!;
+        Assert.Equal(originalLease.AttemptId, recoveryLease.AttemptId);
+        Assert.NotEqual(
+            originalLease.ExecutionId,
+            recoveryLease.ExecutionId);
+
+        Assert.False(rooms.PublishRegistryManagedV2RotationCandidate(
+            originalLease,
+            Guid.NewGuid()));
+        Assert.False(rooms.MarkRegistryManagedV2RotationUnresolved(
+            originalLease));
+        Assert.False(rooms.RollbackRegistryManagedV2Rotation(
+            originalLease));
+        Assert.False(rooms.CompleteRegistryManagedV2Rotation(
+            originalLease,
+            candidateId));
+        Assert.False(rooms.RelinquishRegistryManagedV2RotationExecution(
+            originalLease));
+
+        Assert.True(rooms.RollbackRegistryManagedV2Rotation(
+            recoveryLease));
+        Assert.True(rooms.RelinquishRegistryManagedV2RotationExecution(
+            recoveryLease));
     }
 
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)

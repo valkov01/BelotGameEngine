@@ -1272,11 +1272,11 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 LobbyInvitationMode.TeamMatch,
                 matchId);
             MultiplayerPrestartRules.ValidateUserId(userId);
-            if (rooms.IsRegistryManagedV2RotationActive(matchId))
+            if (rooms.PreflightRegistryManagedV2Rotation(
+                    matchId,
+                    userId) is { } preflight)
             {
-                return new TeamMatchInvitationRotationResult(
-                    TeamMatchInvitationRotationStatus.Conflict,
-                    Error: "A Team Match invitation rotation is already in progress.");
+                return preflight;
             }
 
             var session = await this.OpenLockedSessionAsync(cancellationToken);
@@ -1445,9 +1445,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     }
                     catch
                     {
-                        retainedAmbiguity =
-                            rooms.MarkRegistryManagedV2RotationUnresolved(
-                                lease);
+                        retainedAmbiguity = true;
                         throw new LobbyInvitationStorageException(
                             "The Team Match rotation commit outcome is unresolved.");
                     }
@@ -1481,8 +1479,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                             "The Team Match invitation rotation commit failed.");
                     }
 
-                    retainedAmbiguity =
-                        rooms.MarkRegistryManagedV2RotationUnresolved(lease);
+                    retainedAmbiguity = true;
                     throw new LobbyInvitationStorageException(
                         "The Team Match rotation commit outcome is unresolved.");
                 }
@@ -1491,8 +1488,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         lease,
                         issued.Invitation!.InvitationId))
                 {
-                    retainedAmbiguity =
-                        rooms.MarkRegistryManagedV2RotationUnresolved(lease);
+                    retainedAmbiguity = true;
                     throw new LobbyInvitationStorageException(
                         "The Team Match rotation could not be published locally.");
                 }
@@ -1539,6 +1535,11 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     && lease is not null)
                 {
                     rooms.MarkRegistryManagedV2RotationUnresolved(lease);
+                }
+
+                if (lease is not null)
+                {
+                    rooms.RelinquishRegistryManagedV2RotationExecution(lease);
                 }
 
                 if (cleanupFailure is not null

@@ -266,6 +266,8 @@ internal sealed partial class TeamMatchLobbyService
 
         public Guid? InvitationRotationAttemptId { get; set; }
 
+        public Guid? InvitationRotationExecutionId { get; set; }
+
         public Guid? InvitationRotationCandidateId { get; set; }
 
         public TeamMatchInvitationRotationAttemptState InvitationRotationAttemptState { get; set; }
@@ -529,12 +531,15 @@ internal sealed partial class TeamMatchLobbyService
             if (room.InvitationRotationAttemptState
                     == TeamMatchInvitationRotationAttemptState.Unresolved
                 && room.InvitationRotationAttemptId is not null
+                && room.InvitationRotationExecutionId is null
                 && room.InvitationRotationCandidateId is not null
                 && room.InvitationId is not null
                 && room.InvitationOwnerGeneration is not null)
             {
                 room.InvitationRotationAttemptState =
                     TeamMatchInvitationRotationAttemptState.RecoveryInProgress;
+                var recoveryExecutionId = Guid.NewGuid();
+                room.InvitationRotationExecutionId = recoveryExecutionId;
                 return new TeamMatchInvitationRotationResult(
                     TeamMatchInvitationRotationStatus.Success,
                     Lease: new TeamMatchInvitationRotationLease(
@@ -543,6 +548,7 @@ internal sealed partial class TeamMatchLobbyService
                         room.InvitationOwnerGeneration,
                         room.InvitationId.Value,
                         room.InvitationRotationAttemptId.Value,
+                        recoveryExecutionId,
                         room.WaitingDeadlineAt,
                         room.InvitationRotationCandidateId.Value));
             }
@@ -562,7 +568,9 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var attemptId = Guid.NewGuid();
+            var executionId = Guid.NewGuid();
             room.InvitationRotationAttemptId = attemptId;
+            room.InvitationRotationExecutionId = executionId;
             room.InvitationRotationAttemptState =
                 TeamMatchInvitationRotationAttemptState.Active;
             var lease = new TeamMatchInvitationRotationLease(
@@ -571,6 +579,7 @@ internal sealed partial class TeamMatchLobbyService
                 room.InvitationOwnerGeneration,
                 room.InvitationId.Value,
                 attemptId,
+                executionId,
                 room.WaitingDeadlineAt);
             return new TeamMatchInvitationRotationResult(
                 TeamMatchInvitationRotationStatus.Success,
@@ -578,17 +587,43 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
-    internal bool IsRegistryManagedV2RotationActive(string matchId)
+    internal TeamMatchInvitationRotationResult? PreflightRegistryManagedV2Rotation(
+        string matchId,
+        string userId)
     {
+        MultiplayerPrestartRules.ValidateUserId(userId);
         LobbyInvitationRules.EnsureValidTarget(
             LobbyInvitationMode.TeamMatch,
             matchId);
         lock (this.gate)
         {
             var room = this.Find(matchId);
-            return room?.InvitationRotationAttemptState
-                is TeamMatchInvitationRotationAttemptState.Active
-                or TeamMatchInvitationRotationAttemptState.RecoveryInProgress;
+            if (room is null)
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.NotFound);
+            }
+
+            if (!IsMember(room, userId)
+                || !string.Equals(
+                    room.HostId,
+                    userId,
+                    StringComparison.Ordinal))
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Forbidden);
+            }
+
+            return room.InvitationRotationAttemptState
+                    is TeamMatchInvitationRotationAttemptState.Active
+                    or TeamMatchInvitationRotationAttemptState.RecoveryInProgress
+                || (room.InvitationRotationAttemptState
+                        == TeamMatchInvitationRotationAttemptState.Unresolved
+                    && room.InvitationRotationExecutionId is not null)
+                ? new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Conflict,
+                    Error: "A Team Match invitation rotation is already in progress.")
+                : null;
         }
     }
 
@@ -635,6 +670,10 @@ internal sealed partial class TeamMatchLobbyService
             this.RollbackRegistryManagedV2Rotation(lease);
             throw;
         }
+        finally
+        {
+            this.RelinquishRegistryManagedV2RotationExecution(lease);
+        }
     }
 
     internal bool CompleteRegistryManagedV2Rotation(
@@ -647,6 +686,7 @@ internal sealed partial class TeamMatchLobbyService
             var room = this.Find(lease.MatchId);
             if (room is null
                 || room.InvitationRotationAttemptId != lease.AttemptId
+                || room.InvitationRotationExecutionId != lease.ExecutionId
                 || room.InvitationRotationAttemptState
                     is not TeamMatchInvitationRotationAttemptState.Active
                     and not TeamMatchInvitationRotationAttemptState.RecoveryInProgress
@@ -667,6 +707,7 @@ internal sealed partial class TeamMatchLobbyService
             room.InvitationRotationCandidateId = null;
             room.InvitationRotationAttemptState =
                 TeamMatchInvitationRotationAttemptState.None;
+            // The execution owner is cleared after cleanup by Relinquish.
             return true;
         }
     }
@@ -681,6 +722,7 @@ internal sealed partial class TeamMatchLobbyService
             var room = this.Find(lease.MatchId);
             if (room is null
                 || room.InvitationRotationAttemptId != lease.AttemptId
+                || room.InvitationRotationExecutionId != lease.ExecutionId
                 || room.InvitationRotationAttemptState
                     != TeamMatchInvitationRotationAttemptState.Active
                 || room.InvitationId != lease.InvitationId
@@ -705,6 +747,7 @@ internal sealed partial class TeamMatchLobbyService
             var room = this.Find(lease.MatchId);
             if (room is null
                 || room.InvitationRotationAttemptId != lease.AttemptId
+                || room.InvitationRotationExecutionId != lease.ExecutionId
                 || room.InvitationRotationCandidateId is null
                 || room.InvitationRotationAttemptState
                     is not TeamMatchInvitationRotationAttemptState.Active
@@ -731,7 +774,12 @@ internal sealed partial class TeamMatchLobbyService
         {
             var room = this.Find(lease.MatchId);
             if (room is null
-                || room.InvitationRotationAttemptId != lease.AttemptId)
+                || room.InvitationRotationAttemptId != lease.AttemptId
+                || room.InvitationRotationExecutionId != lease.ExecutionId
+                || room.InvitationId != lease.InvitationId
+                || room.InvitationOwnerGeneration != lease.OwnerGeneration
+                || room.WaitingDeadlineAt != lease.WaitingDeadlineAt
+                || room.HostId != lease.HostUserId)
             {
                 return false;
             }
@@ -740,6 +788,29 @@ internal sealed partial class TeamMatchLobbyService
             room.InvitationRotationCandidateId = null;
             room.InvitationRotationAttemptState =
                 TeamMatchInvitationRotationAttemptState.None;
+            return true;
+        }
+    }
+
+    internal bool RelinquishRegistryManagedV2RotationExecution(
+        TeamMatchInvitationRotationLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var room = this.Find(lease.MatchId);
+            if (room is null
+                || (room.InvitationRotationAttemptId is { } attempt
+                    && attempt != lease.AttemptId)
+                || room.InvitationRotationExecutionId != lease.ExecutionId
+                || room.InvitationOwnerGeneration != lease.OwnerGeneration
+                || room.WaitingDeadlineAt != lease.WaitingDeadlineAt
+                || room.HostId != lease.HostUserId)
+            {
+                return false;
+            }
+
+            room.InvitationRotationExecutionId = null;
             return true;
         }
     }
