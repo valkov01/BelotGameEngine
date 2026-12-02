@@ -1614,6 +1614,213 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             }
         });
 
+    internal Task<TeamMatchLobbyResult> StartTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string userId,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(rooms);
+            LobbyInvitationRules.EnsureValidTarget(
+                LobbyInvitationMode.TeamMatch,
+                matchId);
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            var session = await this.OpenLockedSessionAsync(
+                cancellationToken);
+            TeamMatchStartLease? lease = null;
+            var registryConfirmed = false;
+            var published = false;
+            var unresolved = false;
+            Exception? operationFailure = null;
+            try
+            {
+                var begin = rooms.BeginStart(matchId, userId);
+                if (begin.Status != TeamMatchLobbyStatus.Success)
+                {
+                    return new TeamMatchLobbyResult(
+                        begin.Status,
+                        Error: begin.Error);
+                }
+
+                lease = begin.Lease!;
+                TeamMatchStartCandidate? candidate;
+                try
+                {
+                    candidate = rooms.ConstructStart(lease);
+                }
+                catch
+                {
+                    throw new LobbyInvitationStorageException(
+                        "The Team Match game could not be constructed.");
+                }
+                if (candidate is null)
+                {
+                    return new TeamMatchLobbyResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "The Team Match start attempt is no longer owned.");
+                }
+
+                var now = this.GetCurrentTime();
+                var invitation = await this.FindActiveAsync(
+                    session.Connection,
+                    session.Transaction,
+                    LobbyInvitationMode.TeamMatch,
+                    matchId,
+                    now,
+                    cancellationToken);
+                if (!MatchesTeamMatchStart(invitation, lease, now))
+                {
+                    if (MatchesClosedTeamMatchStart(
+                            invitation,
+                            lease))
+                    {
+                        registryConfirmed = true;
+                        var publication = rooms.PublishStarted(lease);
+                        if (publication.Status
+                            != TeamMatchLobbyStatus.Success)
+                        {
+                            unresolved = true;
+                            throw new LobbyInvitationStorageException(
+                                "The Team Match start recovery could not be published.");
+                        }
+
+                        published = true;
+                        return publication;
+                    }
+
+                    rooms.RollbackStart(lease);
+                    return new TeamMatchLobbyResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "The Team Match invitation is unavailable for start.");
+                }
+
+                await CloseTeamMatchAdmissionAsync(
+                    session.Connection,
+                    session.Transaction,
+                    lease,
+                    now,
+                    cancellationToken);
+                try
+                {
+                    await (this.commit is null
+                        ? session.Transaction.CommitAsync(
+                            cancellationToken)
+                        : this.commit(
+                            session.Transaction,
+                            cancellationToken));
+                }
+                catch
+                {
+                    await DisposeRotationSessionAsync(session);
+                    session = null!;
+                    LobbyInvitationRecord? current;
+                    try
+                    {
+                        current = await FindActiveTeamMatchStartAfterCommitAsync(
+                            lease,
+                            CancellationToken.None);
+                    }
+                    catch
+                    {
+                        unresolved = true;
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match start outcome is unresolved.");
+                    }
+
+                    if (MatchesClosedTeamMatchStart(
+                            current,
+                            lease))
+                    {
+                        registryConfirmed = true;
+                        var publication = rooms.PublishStarted(lease);
+                        if (publication.Status
+                            != TeamMatchLobbyStatus.Success)
+                        {
+                            unresolved = true;
+                            throw new LobbyInvitationStorageException(
+                                "The Team Match start could not be published.");
+                        }
+
+                        published = true;
+                        return publication;
+                    }
+
+                    if (MatchesTeamMatchStart(
+                            current,
+                            lease,
+                            this.GetCurrentTime()))
+                    {
+                        rooms.RollbackStart(lease);
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match start commit failed.");
+                    }
+
+                    unresolved =
+                        true;
+                    throw new LobbyInvitationStorageException(
+                        "The Team Match start outcome is unresolved.");
+                }
+
+                registryConfirmed = true;
+                var result = rooms.PublishStarted(lease);
+                if (result.Status != TeamMatchLobbyStatus.Success)
+                {
+                    unresolved = true;
+                    throw new LobbyInvitationStorageException(
+                        "The Team Match start could not be published.");
+                }
+
+                published = true;
+                return result;
+            }
+            catch (Exception failure)
+            {
+                operationFailure = failure;
+                throw;
+            }
+            finally
+            {
+                LobbyInvitationStorageException? cleanupFailure = null;
+                if (session is not null)
+                {
+                    try
+                    {
+                        await session.DisposeAsync();
+                    }
+                    catch (LobbyInvitationStorageException failure)
+                    {
+                        cleanupFailure = failure;
+                    }
+                }
+
+                if (lease is not null
+                    && !registryConfirmed
+                    && !unresolved)
+                {
+                    rooms.RollbackStart(lease);
+                }
+                else if (lease is not null
+                    && unresolved
+                    && !published)
+                {
+                    rooms.MarkStartUnresolved(lease);
+                }
+
+                if (cleanupFailure is not null
+                    && published
+                    && operationFailure is null)
+                {
+                    // The published start is already committed.
+                }
+                else if (cleanupFailure is not null
+                    && operationFailure is null)
+                {
+                    throw cleanupFailure;
+                }
+            }
+        });
+
     private async Task<LobbyInvitationRecord?> FindActiveTeamMatchAfterCommitAsync(
         TeamMatchInvitationRotationLease lease,
         CancellationToken cancellationToken)
@@ -1643,6 +1850,112 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             }
         }
     }
+
+    private async Task<LobbyInvitationRecord?> FindActiveTeamMatchStartAfterCommitAsync(
+        TeamMatchStartLease lease,
+        CancellationToken cancellationToken)
+    {
+        var session = await this.OpenLockedSessionAsync(cancellationToken);
+        LobbyInvitationRecord? current = null;
+        try
+        {
+            current = await this.FindActiveAsync(
+                session.Connection,
+                session.Transaction,
+                LobbyInvitationMode.TeamMatch,
+                lease.MatchId,
+                this.GetCurrentTime(),
+                cancellationToken);
+            return current;
+        }
+        finally
+        {
+            try
+            {
+                await session.DisposeAsync();
+            }
+            catch (LobbyInvitationStorageException)
+                when (current is not null)
+            {
+            }
+        }
+    }
+
+    private static async Task CloseTeamMatchAdmissionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        TeamMatchStartLease lease,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE public.lobby_invitations
+            SET admission_closed_at = @now
+            WHERE invitation_id = @invitation_id
+                AND mode = 'TeamMatch'
+                AND target_id = @target_id
+                AND owner_generation = @owner_generation
+                AND admission_expires_at = @deadline
+                AND reservation_expires_at IS NULL
+                AND released_at IS NULL
+                AND admission_closed_at IS NULL;
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue(
+            "now",
+            NpgsqlDbType.TimestampTz,
+            now);
+        command.Parameters.AddWithValue(
+            "invitation_id",
+            NpgsqlDbType.Uuid,
+            lease.InvitationId!.Value);
+        command.Parameters.AddWithValue(
+            "target_id",
+            NpgsqlDbType.Text,
+            lease.MatchId);
+        command.Parameters.AddWithValue(
+            "owner_generation",
+            NpgsqlDbType.Text,
+            lease.OwnerGeneration!);
+        command.Parameters.AddWithValue(
+            "deadline",
+            NpgsqlDbType.TimestampTz,
+            lease.WaitingDeadlineAt!.Value);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new LobbyInvitationStorageException(
+                "The Team Match invitation could not be closed atomically.");
+        }
+    }
+
+    private static bool MatchesTeamMatchStart(
+        LobbyInvitationRecord? invitation,
+        TeamMatchStartLease lease,
+        DateTimeOffset now) =>
+        invitation is not null
+        && invitation.InvitationId == lease.InvitationId
+        && invitation.Mode == LobbyInvitationMode.TeamMatch
+        && invitation.TargetId == lease.MatchId
+        && invitation.OwnerGeneration == lease.OwnerGeneration
+        && invitation.AdmissionExpiresAt == lease.WaitingDeadlineAt
+        && invitation.ReservationExpiresAt is null
+        && invitation.AdmissionClosedAt is null
+        && invitation.IsReserved(now)
+        && now < lease.WaitingDeadlineAt;
+
+    private static bool MatchesClosedTeamMatchStart(
+        LobbyInvitationRecord? invitation,
+        TeamMatchStartLease lease) =>
+        invitation is not null
+        && invitation.InvitationId == lease.InvitationId
+        && invitation.Mode == LobbyInvitationMode.TeamMatch
+        && invitation.TargetId == lease.MatchId
+        && invitation.OwnerGeneration == lease.OwnerGeneration
+        && invitation.AdmissionExpiresAt == lease.WaitingDeadlineAt
+        && invitation.ReservationExpiresAt is null
+        && invitation.AdmissionClosedAt is not null;
 
     private async Task<LobbyInvitationRecord?> FindExactActiveTeamMatchAsync(
         TeamMatchInvitationRotationLease lease,

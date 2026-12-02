@@ -136,7 +136,11 @@ internal sealed record TeamMatchStartLease(
     Guid AttemptId,
     int ScheduledDeals,
     bool BarometerEnabled,
-    IReadOnlyList<TeamMatchHumanSeat> HumanSeats)
+    IReadOnlyList<TeamMatchHumanSeat> HumanSeats,
+    Guid? InvitationId = null,
+    string? OwnerGeneration = null,
+    DateTimeOffset? WaitingDeadlineAt = null,
+    Guid? ExecutionId = null)
 {
     public override string ToString() => nameof(TeamMatchStartLease);
 }
@@ -145,6 +149,10 @@ internal sealed record TeamMatchStartBeginResult(
     TeamMatchLobbyStatus Status,
     TeamMatchStartLease? Lease = null,
     string? Error = null);
+
+internal sealed record TeamMatchStartCandidate(
+    TeamMatchCoreCoordinator Game,
+    TeamMatchSeatActionBoundary Actions);
 
 /// <summary>
 /// A10.3 private lobby state. Process-local pending #12 durable persistence.
@@ -255,6 +263,14 @@ internal sealed partial class TeamMatchLobbyService
         public TeamMatchLobbyLifecycleState LifecycleState { get; set; }
 
         public Guid? StartAttemptId { get; set; }
+
+        public Guid? StartExecutionId { get; set; }
+
+        public bool StartUnresolved { get; set; }
+
+        public TeamMatchCoreCoordinator? PendingGame { get; set; }
+
+        public TeamMatchSeatActionBoundary? PendingActions { get; set; }
 
         public required bool RegistryManaged { get; init; }
 
@@ -1233,6 +1249,25 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
+            if (match.StartUnresolved && match.StartAttemptId is not null)
+            {
+                if (match.StartExecutionId is not null)
+                {
+                    return new TeamMatchStartBeginResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "A Team Match start recovery is already in progress.");
+                }
+
+                var executionId = Guid.NewGuid();
+                match.StartExecutionId = executionId;
+                return new TeamMatchStartBeginResult(
+                    TeamMatchLobbyStatus.Success,
+                    ExistingStartLease(
+                        match,
+                        match.StartAttemptId.Value,
+                        executionId));
+            }
+
             if (match.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
             {
                 return new TeamMatchStartBeginResult(
@@ -1276,8 +1311,13 @@ internal sealed partial class TeamMatchLobbyService
                 .Where(seat => seat.UserId != null)
                 .Select(seat => new TeamMatchHumanSeat(
                     seat.Table, seat.Position, seat.UserId!))
-                .ToArray());
+                .ToArray(),
+                match.InvitationId,
+                match.InvitationOwnerGeneration,
+                match.WaitingDeadlineAt,
+                Guid.NewGuid());
             match.StartAttemptId = attempt.AttemptId;
+            match.StartExecutionId = attempt.ExecutionId;
             match.LifecycleState = TeamMatchLobbyLifecycleState.Starting;
             return new TeamMatchStartBeginResult(TeamMatchLobbyStatus.Success, attempt);
         }
@@ -1299,6 +1339,10 @@ internal sealed partial class TeamMatchLobbyService
             match.Game = game;
             match.Actions = actions;
             match.StartAttemptId = null;
+            match.StartExecutionId = null;
+            match.StartUnresolved = false;
+            match.PendingGame = null;
+            match.PendingActions = null;
             match.LifecycleState = TeamMatchLobbyLifecycleState.Started;
             return true;
         }
@@ -1317,12 +1361,127 @@ internal sealed partial class TeamMatchLobbyService
             match.Game = null;
             match.Actions = null;
             match.StartAttemptId = null;
+            match.StartExecutionId = null;
+            match.StartUnresolved = false;
+            match.PendingGame = null;
+            match.PendingActions = null;
             match.LifecycleState = TeamMatchLobbyLifecycleState.Waiting;
             match.BotAutomationPending[1] = false;
             match.BotAutomationPending[2] = false;
             this.ExpireWaiting(match);
             return true;
         }
+    }
+
+    internal TeamMatchStartCandidate? ConstructStart(TeamMatchStartLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var match = this.Find(lease.MatchId);
+            if (match is null || !OwnsStartAttempt(match, lease))
+            {
+                return null;
+            }
+
+            if (match.PendingGame is not null
+                && match.PendingActions is not null)
+            {
+                return new TeamMatchStartCandidate(
+                    match.PendingGame,
+                    match.PendingActions);
+            }
+
+            var game = this.createGame(
+                lease.ScheduledDeals,
+                lease.BarometerEnabled);
+            ConfigureHumanSeats(game, lease.HumanSeats);
+            var actions = new TeamMatchSeatActionBoundary(
+                game,
+                lease.HumanSeats,
+                this.publicEventCapacity);
+            match.PendingGame = game;
+            match.PendingActions = actions;
+            return new TeamMatchStartCandidate(game, actions);
+        }
+    }
+
+    internal bool MarkStartUnresolved(TeamMatchStartLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var match = this.Find(lease.MatchId);
+            if (match is null
+                || !OwnsStartAttempt(match, lease)
+                || match.PendingGame is null
+                || match.PendingActions is null)
+            {
+                return false;
+            }
+
+            match.StartExecutionId = null;
+            match.StartUnresolved = true;
+            return true;
+        }
+    }
+
+    internal TeamMatchLobbyResult PublishStarted(
+        TeamMatchStartLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var match = this.Find(lease.MatchId);
+            if (match is null
+                || !OwnsStartAttempt(match, lease)
+                || match.PendingGame is null
+                || match.PendingActions is null)
+            {
+                return Conflict(
+                    "The Team Match start attempt is no longer owned.");
+            }
+
+            var game = match.PendingGame;
+            var actions = match.PendingActions;
+            if (!this.CompleteStartUnlocked(
+                    match,
+                    lease,
+                    game,
+                    actions))
+            {
+                return Conflict(
+                    "The Team Match start attempt is no longer owned.");
+            }
+
+            this.ScheduleAssignedBots(match, 1);
+            this.ScheduleAssignedBots(match, 2);
+            return new TeamMatchLobbyResult(
+                TeamMatchLobbyStatus.Success,
+                View(match, lease.HostUserId));
+        }
+    }
+
+    private bool CompleteStartUnlocked(
+        RoomState match,
+        TeamMatchStartLease lease,
+        TeamMatchCoreCoordinator game,
+        TeamMatchSeatActionBoundary actions)
+    {
+        if (!OwnsStartAttempt(match, lease))
+        {
+            return false;
+        }
+
+        match.Game = game;
+        match.Actions = actions;
+        match.StartAttemptId = null;
+        match.StartExecutionId = null;
+        match.StartUnresolved = false;
+        match.PendingGame = null;
+        match.PendingActions = null;
+        match.LifecycleState = TeamMatchLobbyLifecycleState.Started;
+        return true;
     }
 
     /// <summary>Returns human seat IDs only to current authorized lobby members.</summary>
@@ -1641,7 +1800,30 @@ internal sealed partial class TeamMatchLobbyService
         room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.V2
         && room.LifecycleState == TeamMatchLobbyLifecycleState.Starting
         && room.StartAttemptId == lease.AttemptId
+        && room.StartExecutionId == lease.ExecutionId
         && string.Equals(room.HostId, lease.HostUserId, StringComparison.Ordinal);
+
+    private static TeamMatchStartLease ExistingStartLease(
+        RoomState room,
+        Guid attemptId,
+        Guid executionId) =>
+        new(
+            room.Id,
+            room.HostId,
+            attemptId,
+            room.ScheduledDeals,
+            room.BarometerEnabled,
+            room.Seats
+                .Where(seat => seat.UserId is not null)
+                .Select(seat => new TeamMatchHumanSeat(
+                    seat.Table,
+                    seat.Position,
+                    seat.UserId!))
+                .ToArray(),
+            room.InvitationId,
+            room.InvitationOwnerGeneration,
+            room.WaitingDeadlineAt,
+            executionId);
 
     private static void ConfigureHumanSeats(
         TeamMatchCoreCoordinator game,

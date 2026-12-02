@@ -514,6 +514,103 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<TeamMatchLobbyResult> StartTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string userId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        LobbyInvitationRules.EnsureValidTarget(
+            LobbyInvitationMode.TeamMatch,
+            matchId);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            var begin = rooms.BeginStart(matchId, userId);
+            if (begin.Status != TeamMatchLobbyStatus.Success)
+            {
+                return Task.FromResult(
+                    new TeamMatchLobbyResult(
+                        begin.Status,
+                        Error: begin.Error));
+            }
+
+            var lease = begin.Lease!;
+            TeamMatchStartCandidate? candidate = null;
+            try
+            {
+                try
+                {
+                    candidate = rooms.ConstructStart(lease);
+                }
+                catch
+                {
+                    throw new InvalidOperationException(
+                        "The Team Match game could not be constructed.");
+                }
+                if (candidate is null)
+                {
+                    rooms.RollbackStart(lease);
+                    return Task.FromResult(
+                        new TeamMatchLobbyResult(
+                            TeamMatchLobbyStatus.Conflict,
+                            Error: "The Team Match start attempt is no longer owned."));
+                }
+
+                var key = new TargetKey(
+                    LobbyInvitationMode.TeamMatch,
+                    matchId);
+                var now = this.GetCurrentTime();
+                if (now >= lease.WaitingDeadlineAt
+                    || lease.InvitationId is null
+                    || lease.OwnerGeneration is null
+                    || !this.activeByTarget.TryGetValue(
+                        key,
+                        out var invitationId)
+                    || invitationId != lease.InvitationId
+                    || !this.invitations.TryGetValue(
+                        invitationId,
+                        out var stored)
+                    || stored.Record.Mode != LobbyInvitationMode.TeamMatch
+                    || stored.Record.TargetId != matchId
+                    || stored.Record.OwnerGeneration != lease.OwnerGeneration
+                    || stored.Record.AdmissionExpiresAt
+                        != lease.WaitingDeadlineAt
+                    || stored.Record.ReservationExpiresAt is not null
+                    || !stored.Record.IsReserved(now)
+                    || stored.Record.AdmissionClosedAt is not null)
+                {
+                    rooms.RollbackStart(lease);
+                    return Task.FromResult(
+                        new TeamMatchLobbyResult(
+                            TeamMatchLobbyStatus.Conflict,
+                            Error: "The Team Match invitation is unavailable for start."));
+                }
+
+                stored.Record = stored.Record with
+                {
+                    AdmissionClosedAt = now,
+                };
+                var published = rooms.PublishStarted(lease);
+                if (published.Status
+                    != TeamMatchLobbyStatus.Success)
+                {
+                    throw new InvalidOperationException(
+                        "The Team Match start could not be published.");
+                }
+
+                return Task.FromResult(published);
+            }
+            catch
+            {
+                rooms.RollbackStart(lease);
+                throw;
+            }
+        }
+    }
+
     public Task<LobbyInvitationRecord?> FindActiveAsync(
         LobbyInvitationMode mode,
         string targetId,
