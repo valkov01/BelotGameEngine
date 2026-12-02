@@ -95,8 +95,24 @@ internal static class TeamMatchLobbyEndpoints
         ClaimsPrincipal caller,
         TeamMatchLobbyService rooms,
         IProfileDisplayNameProvider names,
-        CancellationToken cancellationToken) =>
-        await Render(rooms.Reserve(matchId, UserId(caller), request), caller, rooms, names, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        if (rooms.IsRegistryManaged(matchId))
+        {
+            return Results.Conflict(
+                new ApiError("Use the coordinated Team Match reservation path."));
+        }
+
+        return await Render(
+            rooms.Reserve(
+                matchId,
+                UserId(caller),
+                request),
+            caller,
+            rooms,
+            names,
+            cancellationToken);
+    }
 
     private static async Task<IResult> RotateInviteAsync(
         string matchId,

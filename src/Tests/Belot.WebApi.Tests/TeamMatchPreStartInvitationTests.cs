@@ -7,6 +7,10 @@ using System.Text.Json.Serialization;
 
 using Belot.Engine.Players;
 
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
 using Xunit;
 
 /// <summary>First-release named seat invitation inbox, no general join-code required.</summary>
@@ -105,12 +109,100 @@ public sealed class TeamMatchPreStartInvitationTests : IDisposable
         Assert.Equal(HttpStatusCode.Forbidden, nowRevoked.StatusCode);
     }
 
+    [Fact]
+    public async Task LegacyHttpSurfaceDoesNotExposeRegistryManagedNamedInvitations()
+    {
+        var key = Convert.ToBase64String(
+            Enumerable.Repeat((byte)19, LobbyInvitationKeyRing.MinimumKeyBytes)
+                .ToArray());
+        using var root = new ApiFactory();
+        using var configured = root.WithWebHostBuilder(builder =>
+            builder.ConfigureAppConfiguration((_, configuration) =>
+                configuration.AddInMemoryCollection(
+                    new Dictionary<string, string?>
+                    {
+                        ["LobbyInvitations:CurrentKeyId"] = "test",
+                        ["LobbyInvitations:Keys:test"] = key,
+                    })));
+        using var configuredClient = configured.CreateClient();
+        var host = Guid.NewGuid().ToString();
+        var invited = Guid.NewGuid().ToString();
+        var created = await configured.Services
+            .GetRequiredService<TeamMatchCoordinatedCreationService>()
+            .CreateAsync(
+                host,
+                new CreateTeamMatchRequest());
+        Assert.Equal(TeamMatchCreationStatus.Success, created.Status);
+        var rooms =
+            configured.Services.GetRequiredService<TeamMatchLobbyService>();
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby!.MatchId,
+                host,
+                new ReserveTeamMatchSeatRequest(
+                    1,
+                    PlayerPosition.East,
+                    invited)).Status);
+        var internalInvite = Assert.Single(
+            rooms.ListInvitations(invited).Invitations!);
+
+        using var inbox = await Send(
+            configuredClient,
+            HttpMethod.Get,
+            "/api/team-matches/invitations",
+            invited);
+        Assert.Equal(HttpStatusCode.OK, inbox.StatusCode);
+        Assert.Empty(
+            (await inbox.Content.ReadFromJsonAsync<
+                TeamMatchReplacementInvitationDto[]>(JsonOptions))!);
+
+        var url = "/api/team-matches/" + created.Lobby.MatchId;
+        using var reserve = await Send(
+            configuredClient,
+            HttpMethod.Post,
+            url + "/reservations",
+            host,
+            new
+            {
+                table = 2,
+                seat = PlayerPosition.West,
+                reservedUserId = "other",
+            });
+        Assert.Equal(HttpStatusCode.Conflict, reserve.StatusCode);
+
+        using var accept = await Send(
+            configuredClient,
+            HttpMethod.Post,
+            url + "/invitations/" + internalInvite.InvitationId + "/accept",
+            invited);
+        Assert.Equal(HttpStatusCode.Conflict, accept.StatusCode);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Forbidden,
+            rooms.Get(created.Lobby.MatchId, invited).Status);
+        Assert.True(rooms.Get(
+                created.Lobby.MatchId,
+                host).Lobby!.Seats
+            .Single(seat =>
+                seat.Table == 1
+                && seat.Seat == PlayerPosition.East)
+            .IsReserved);
+    }
+
     public void Dispose() { this.client.Dispose(); this.factory.Dispose(); }
 
     private async Task<HttpResponseMessage> Send(HttpMethod method, string path, string user, object? body = null)
+        => await Send(this.client, method, path, user, body);
+
+    private static async Task<HttpResponseMessage> Send(
+        HttpClient client,
+        HttpMethod method,
+        string path,
+        string user,
+        object? body = null)
     {
         using var req = ApiFactory.CreateAuthenticatedRequest(method, path, ApiFactory.CreateAccessToken(user));
         if (body != null) req.Content = JsonContent.Create(body, options: JsonOptions);
-        return await this.client.SendAsync(req);
+        return await client.SendAsync(req);
     }
 }

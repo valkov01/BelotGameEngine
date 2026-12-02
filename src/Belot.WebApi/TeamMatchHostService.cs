@@ -327,6 +327,18 @@ internal sealed partial class TeamMatchLobbyService
     /// <summary>Private invitation inbox. The user does not need lobby membership yet.</summary>
     public TeamMatchHostResult ListInvitations(string userId)
     {
+        return this.ListInvitations(userId, includeRegistryManaged: true);
+    }
+
+    internal TeamMatchHostResult ListLegacyInvitations(string userId)
+    {
+        return this.ListInvitations(userId, includeRegistryManaged: false);
+    }
+
+    private TeamMatchHostResult ListInvitations(
+        string userId,
+        bool includeRegistryManaged)
+    {
         if (string.IsNullOrWhiteSpace(userId))
         {
             return new TeamMatchHostResult(TeamMatchLobbyStatus.Forbidden);
@@ -338,7 +350,8 @@ internal sealed partial class TeamMatchLobbyService
                 .SelectMany(room =>
                 {
                     this.ExpireWaiting(room);
-                    var prestart = (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy
+                    var prestart = (includeRegistryManaged || !room.RegistryManaged)
+                        && (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy
                             || room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting)
                         && room.Game is null
                         ? room.PreStartInvitations.Values

@@ -57,18 +57,16 @@ internal static class TeamMatchHostEndpoints
 
     private static IResult ListReplacementInvites(
         ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.ListInvitations(UserId(caller)), result => Results.Ok(result.Invitations));
+        Respond(rooms.ListLegacyInvitations(UserId(caller)), result => Results.Ok(result.Invitations));
 
-    private static async Task<IResult> AcceptReplacement(
+    private static IResult AcceptReplacement(
         string matchId, string invitationId, ClaimsPrincipal caller,
-        TeamMatchCoordinatedNamedInvitationService invitations,
-        CancellationToken cancellationToken) =>
+        TeamMatchLobbyService rooms) =>
         Respond(
-            await invitations.AcceptAsync(
+            rooms.AcceptReplacement(
                 matchId,
                 UserId(caller),
-                invitationId,
-                cancellationToken),
+                invitationId),
             result => Results.Ok(result.Lobby));
 
     private static IResult GetResults(

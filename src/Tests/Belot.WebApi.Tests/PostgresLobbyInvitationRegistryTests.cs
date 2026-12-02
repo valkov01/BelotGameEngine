@@ -2117,6 +2117,63 @@ public sealed class PostgresLobbyInvitationRegistryTests
     }
 
     [PostgresInvitationFact]
+    public async Task NamedTeamAdmissionSurvivesPostClaimCleanupFailure()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 806 },
+                initialFillSequence: 835));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creationRegistry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby!.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    2,
+                    PlayerPosition.West,
+                    "guest")).Status);
+        var invite = Assert.Single(
+            rooms.ListInvitations("guest").Invitations!);
+        var cleanupAttempts = 0;
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            afterTransactionDispose: (_, _) =>
+            {
+                if (Interlocked.Increment(ref cleanupAttempts) == 1)
+                {
+                    throw new InvalidOperationException(
+                        "private named admission cleanup detail");
+                }
+
+                return Task.CompletedTask;
+            });
+
+        var accepted = await new TeamMatchCoordinatedNamedInvitationService(
+            registry,
+            rooms).AcceptAsync(
+                created.Lobby.MatchId,
+                "guest",
+                invite.InvitationId);
+
+        Assert.Equal(TeamMatchLobbyStatus.Success, accepted.Status);
+        Assert.Equal(
+            new TeamMatchSeatAddress(2, PlayerPosition.West),
+            accepted.Lobby!.YourSeat);
+        Assert.Equal(
+            new TeamMatchSeatAddress(2, PlayerPosition.West),
+            rooms.Get(created.Lobby.MatchId, "guest").Lobby!.YourSeat);
+        Assert.Empty(rooms.ListInvitations("guest").Invitations!);
+        Assert.NotNull(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId));
+    }
+
+    [PostgresInvitationFact]
     public async Task NamedInvitationsSurviveRotationActiveAndUnresolvedStates()
     {
         await using var context = await TestDatabase.CreateAsync();
