@@ -155,6 +155,13 @@ internal sealed record TeamMatchStartCandidate(
     TeamMatchCoreCoordinator Game,
     TeamMatchSeatActionBoundary Actions);
 
+internal sealed record TeamMatchStartRecoveryState(
+    Guid? AttemptId,
+    Guid? ExecutionId,
+    bool Unresolved,
+    TeamMatchLobbyLifecycleState LifecycleState,
+    TeamMatchCoreCoordinator? PendingGame);
+
 /// <summary>
 /// A10.3 private lobby state. Process-local pending #12 durable persistence.
 /// All admission, host, seat, reserve and start mutations are serialized together.
@@ -1427,6 +1434,23 @@ internal sealed partial class TeamMatchLobbyService
             match.StartExecutionId = null;
             match.StartUnresolved = true;
             return true;
+        }
+    }
+
+    internal TeamMatchStartRecoveryState? GetStartRecoveryStateForAudit(
+        string matchId)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            return room is null
+                ? null
+                : new TeamMatchStartRecoveryState(
+                    room.StartAttemptId,
+                    room.StartExecutionId,
+                    room.StartUnresolved,
+                    room.LifecycleState,
+                    room.PendingGame);
         }
     }
 

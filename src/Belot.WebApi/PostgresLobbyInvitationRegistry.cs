@@ -1683,7 +1683,24 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     matchId,
                     now,
                     cancellationToken);
-                if (!MatchesTeamMatchStart(invitation, lease, now))
+                var identity = ClassifyTeamMatchStartInvitation(
+                    invitation,
+                    lease);
+                if (identity is not TeamMatchStartInvitationIdentity.Open
+                        and not TeamMatchStartInvitationIdentity.Closed)
+                {
+                    unresolved = recoveryAdmitted;
+                    if (!recoveryAdmitted)
+                    {
+                        rooms.RollbackStart(lease);
+                    }
+
+                    return new TeamMatchLobbyResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "The Team Match invitation identity is unavailable.");
+                }
+
+                if (identity == TeamMatchStartInvitationIdentity.Closed)
                 {
                     if (recoveryAdmitted
                         && MatchesClosedTeamMatchStart(
@@ -1704,10 +1721,14 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         return publication;
                     }
 
-                    rooms.RollbackStart(lease);
+                    if (!recoveryAdmitted)
+                    {
+                        rooms.RollbackStart(lease);
+                    }
+
                     return new TeamMatchLobbyResult(
                         TeamMatchLobbyStatus.Conflict,
-                        Error: "The Team Match invitation is unavailable for start.");
+                        Error: "The Team Match invitation admission is already closed.");
                 }
 
                 now = this.GetCurrentTime();
@@ -1725,6 +1746,13 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     lease,
                     now,
                     cancellationToken);
+                if (this.GetCurrentTime() >= lease.WaitingDeadlineAt)
+                {
+                    return new TeamMatchLobbyResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "The Team Match admission deadline has elapsed.");
+                }
+
                 try
                 {
                     commitAttempted = true;
@@ -1788,10 +1816,10 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         return publication;
                     }
 
-                    if (MatchesTeamMatchStart(
+                    if (ClassifyTeamMatchStartInvitation(
                             current,
-                            lease,
-                            this.GetCurrentTime()))
+                            lease)
+                        == TeamMatchStartInvitationIdentity.Open)
                     {
                         rooms.RollbackStart(lease);
                         throw new LobbyInvitationStorageException(
@@ -1996,6 +2024,35 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         && invitation.AdmissionClosedAt is null
         && invitation.IsReserved(now)
         && now < lease.WaitingDeadlineAt;
+
+    private enum TeamMatchStartInvitationIdentity
+    {
+        MissingOrUnexpected,
+        Open,
+        Closed,
+    }
+
+    private static TeamMatchStartInvitationIdentity
+        ClassifyTeamMatchStartInvitation(
+            LobbyInvitationRecord? invitation,
+            TeamMatchStartLease lease)
+    {
+        if (invitation is null
+            || invitation.InvitationId != lease.InvitationId
+            || invitation.Mode != LobbyInvitationMode.TeamMatch
+            || invitation.TargetId != lease.MatchId
+            || invitation.OwnerGeneration != lease.OwnerGeneration
+            || invitation.AdmissionExpiresAt != lease.WaitingDeadlineAt
+            || invitation.ReservationExpiresAt is not null)
+        {
+            return TeamMatchStartInvitationIdentity
+                .MissingOrUnexpected;
+        }
+
+        return invitation.AdmissionClosedAt is null
+            ? TeamMatchStartInvitationIdentity.Open
+            : TeamMatchStartInvitationIdentity.Closed;
+    }
 
     private static bool MatchesClosedTeamMatchStart(
         LobbyInvitationRecord? invitation,

@@ -565,21 +565,59 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                     LobbyInvitationMode.TeamMatch,
                     matchId);
                 var now = this.GetCurrentTime();
-                if (lease.IsRecovery
-                    && this.activeByTarget.TryGetValue(
+                if (!this.activeByTarget.TryGetValue(
                         key,
-                        out var closedId)
-                    && this.invitations.TryGetValue(
-                        closedId,
-                        out var closed)
-                    && closedId == lease.InvitationId
-                    && closed.Record.Mode == LobbyInvitationMode.TeamMatch
-                    && closed.Record.TargetId == matchId
-                    && closed.Record.OwnerGeneration == lease.OwnerGeneration
-                    && closed.Record.AdmissionExpiresAt
-                        == lease.WaitingDeadlineAt
-                    && closed.Record.AdmissionClosedAt is not null
-                    && closed.Record.ReservationExpiresAt is null)
+                        out var activeId)
+                    || activeId != lease.InvitationId
+                    || !this.invitations.TryGetValue(
+                        activeId,
+                        out var current))
+                {
+                    if (lease.IsRecovery)
+                    {
+                        unresolved = true;
+                        rooms.MarkStartUnresolved(lease);
+                        return Task.FromResult(
+                            new TeamMatchLobbyResult(
+                                TeamMatchLobbyStatus.Conflict,
+                                Error: "The Team Match invitation identity is unavailable."));
+                    }
+
+                    rooms.RollbackStart(lease);
+                    return Task.FromResult(
+                        new TeamMatchLobbyResult(
+                            TeamMatchLobbyStatus.Conflict,
+                            Error: "The Team Match invitation identity is unavailable."));
+                }
+
+                var record = current.Record;
+                var identityMatches =
+                    record.Mode == LobbyInvitationMode.TeamMatch
+                    && record.TargetId == matchId
+                    && record.OwnerGeneration == lease.OwnerGeneration
+                    && record.AdmissionExpiresAt == lease.WaitingDeadlineAt
+                    && record.ReservationExpiresAt is null;
+                if (!identityMatches)
+                {
+                    if (lease.IsRecovery)
+                    {
+                        unresolved = true;
+                        rooms.MarkStartUnresolved(lease);
+                        return Task.FromResult(
+                            new TeamMatchLobbyResult(
+                                TeamMatchLobbyStatus.Conflict,
+                                Error: "The Team Match invitation identity is unexpected."));
+                    }
+
+                    rooms.RollbackStart(lease);
+                    return Task.FromResult(
+                        new TeamMatchLobbyResult(
+                            TeamMatchLobbyStatus.Conflict,
+                            Error: "The Team Match invitation identity is unexpected."));
+                }
+
+                if (lease.IsRecovery
+                    && record.AdmissionClosedAt is not null)
                 {
                     registryConfirmed = true;
                     var recovered = rooms.PublishStarted(lease);
@@ -597,21 +635,8 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 if (now >= lease.WaitingDeadlineAt
                     || lease.InvitationId is null
                     || lease.OwnerGeneration is null
-                    || !this.activeByTarget.TryGetValue(
-                        key,
-                        out var invitationId)
-                    || invitationId != lease.InvitationId
-                    || !this.invitations.TryGetValue(
-                        invitationId,
-                        out var stored)
-                    || stored.Record.Mode != LobbyInvitationMode.TeamMatch
-                    || stored.Record.TargetId != matchId
-                    || stored.Record.OwnerGeneration != lease.OwnerGeneration
-                    || stored.Record.AdmissionExpiresAt
-                        != lease.WaitingDeadlineAt
-                    || stored.Record.ReservationExpiresAt is not null
-                    || !stored.Record.IsReserved(now)
-                    || stored.Record.AdmissionClosedAt is not null)
+                    || !record.IsReserved(now)
+                    || record.AdmissionClosedAt is not null)
                 {
                     rooms.RollbackStart(lease);
                     return Task.FromResult(
@@ -620,7 +645,7 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                             Error: "The Team Match invitation is unavailable for start."));
                 }
 
-                stored.Record = stored.Record with
+                current.Record = record with
                 {
                     AdmissionClosedAt = now,
                 };

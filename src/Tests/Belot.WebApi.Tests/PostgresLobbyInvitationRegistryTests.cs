@@ -2469,6 +2469,43 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Null(rollbackRooms.GetCoordinatorForAudit(
                 rollbackCreated.Lobby.MatchId));
 
+        var precommitRooms = CreateTeamRooms(context);
+        var precommitCreationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 844 },
+                initialFillSequence: 865));
+        var precommitCreated = await CreateReadyRegistryManagedTeamAsync(
+            precommitCreationRegistry,
+            precommitRooms,
+            "precommit-host");
+        var commitAttempts = 0;
+        var precommitRegistry = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            commit: (transaction, cancellationToken) =>
+                Interlocked.Increment(ref commitAttempts) == 1
+                    ? Task.FromException(
+                        new InvalidOperationException(
+                            "failed before commit"))
+                    : transaction.CommitAsync(cancellationToken));
+        var precommitStart = new TeamMatchCoordinatedStartService(
+            precommitRegistry,
+            precommitRooms);
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => precommitStart.StartAsync(
+                precommitCreated.Lobby!.MatchId,
+                "precommit-host"));
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Waiting,
+            precommitRooms.GetLifecycleStateForAudit(
+                precommitCreated.Lobby.MatchId));
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            (await precommitStart.StartAsync(
+                precommitCreated.Lobby.MatchId,
+                "precommit-host")).Status);
+        Assert.NotNull(precommitRooms.GetCoordinatorForAudit(
+            precommitCreated.Lobby.MatchId));
+
         var ambiguousRooms = CreateTeamRooms(context);
         var ambiguousCreationRegistry = context.CreateRegistry(
                 new DeterministicRandom(
@@ -2598,6 +2635,16 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Equal(1, constructions);
         Assert.Null(rooms.GetCoordinatorForAudit(
                 created.Lobby.MatchId));
+        var unresolvedState = rooms.GetStartRecoveryStateForAudit(
+            created.Lobby.MatchId)!;
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Starting,
+            unresolvedState.LifecycleState);
+        Assert.True(unresolvedState.Unresolved);
+        Assert.NotNull(unresolvedState.PendingGame);
+        Assert.Null(unresolvedState.ExecutionId);
+        var originalAttemptId = unresolvedState.AttemptId;
+        var originalPendingGame = unresolvedState.PendingGame;
 
         var second = context.CreateRegistry(
                 new DeterministicRandom(Array.Empty<int>()),
@@ -2611,6 +2658,20 @@ public sealed class PostgresLobbyInvitationRegistryTests
                         created.Lobby.MatchId,
                         "host"));
         Assert.Equal(1, constructions);
+        var repeatedState = rooms.GetStartRecoveryStateForAudit(
+            created.Lobby.MatchId)!;
+        Assert.Equal(originalAttemptId, repeatedState.AttemptId);
+        Assert.Same(originalPendingGame, repeatedState.PendingGame);
+        Assert.Null(repeatedState.ExecutionId);
+        var reclaim = rooms.BeginStart(
+            created.Lobby.MatchId,
+            "host");
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            reclaim.Status);
+        Assert.Equal(originalAttemptId, reclaim.Lease!.AttemptId);
+        Assert.NotNull(reclaim.Lease.ExecutionId);
+        Assert.True(rooms.MarkStartUnresolved(reclaim.Lease));
 
         var recovery = context.CreateRegistry(
                 new DeterministicRandom(Array.Empty<int>()));
@@ -2703,6 +2764,15 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 unexpected.Status);
         Assert.Null(unresolvedRooms.GetCoordinatorForAudit(
                 unresolved.Lobby.MatchId));
+        var unresolvedState = unresolvedRooms
+            .GetStartRecoveryStateForAudit(
+                unresolved.Lobby.MatchId)!;
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Starting,
+            unresolvedState.LifecycleState);
+        Assert.True(unresolvedState.Unresolved);
+        Assert.NotNull(unresolvedState.PendingGame);
+        Assert.Null(unresolvedState.ExecutionId);
     }
 
     [PostgresInvitationFact]

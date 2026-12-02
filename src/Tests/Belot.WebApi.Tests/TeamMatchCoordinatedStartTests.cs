@@ -199,6 +199,59 @@ public sealed class TeamMatchCoordinatedStartTests
             admissionResult.Status);
     }
 
+    [Fact]
+    public async Task RecoveryRetainsCandidateAcrossUnexpectedAndMissingInvitation()
+    {
+        var fixture = new Fixture(305, 306);
+        var created = await fixture.CreateReadyAsync("host");
+        var lease = fixture.Rooms.BeginStart(
+            created.Lobby!.MatchId,
+            "host").Lease!;
+        var candidate = fixture.Rooms.ConstructStart(lease);
+        Assert.NotNull(candidate);
+        Assert.True(fixture.Rooms.MarkStartUnresolved(lease));
+        var initial = fixture.Rooms.GetStartRecoveryStateForAudit(
+            created.Lobby.MatchId)!;
+        Assert.Null(initial.ExecutionId);
+        Assert.Same(candidate!.Game, initial.PendingGame);
+
+        Assert.True(await fixture.Registry.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId,
+            LobbyInvitationReleaseReason.Revoked));
+        var result = await fixture.Start.StartAsync(
+            created.Lobby.MatchId,
+            "host");
+        Assert.Equal(TeamMatchLobbyStatus.Conflict, result.Status);
+        var afterMissing = fixture.Rooms.GetStartRecoveryStateForAudit(
+            created.Lobby.MatchId)!;
+        Assert.Equal(initial.AttemptId, afterMissing.AttemptId);
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Starting,
+            afterMissing.LifecycleState);
+        Assert.True(afterMissing.Unresolved);
+        Assert.Null(afterMissing.ExecutionId);
+        Assert.Same(candidate.Game, afterMissing.PendingGame);
+
+        var foreign = await fixture.Registry.IssueAsync(
+            new LobbyInvitationRequest(
+                LobbyInvitationMode.TeamMatch,
+                created.Lobby.MatchId,
+                "foreign-generation"));
+        Assert.True(foreign.IsIssued);
+        var unexpected = await fixture.Start.StartAsync(
+            created.Lobby.MatchId,
+            "host");
+        Assert.Equal(
+            TeamMatchLobbyStatus.Conflict,
+            unexpected.Status);
+        var afterUnexpected = fixture.Rooms.GetStartRecoveryStateForAudit(
+            created.Lobby.MatchId)!;
+        Assert.Equal(initial.AttemptId, afterUnexpected.AttemptId);
+        Assert.Same(candidate.Game, afterUnexpected.PendingGame);
+        Assert.Null(afterUnexpected.ExecutionId);
+    }
+
     private sealed class Fixture
     {
         private readonly Clock clock = new();
