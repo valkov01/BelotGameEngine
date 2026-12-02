@@ -26,6 +26,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     private readonly Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose;
     private readonly Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit;
     private readonly Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile;
+    private readonly Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation;
     private readonly ILogger<PostgresLobbyInvitationRegistry>? logger;
     private readonly object compensationGate = new();
     private readonly Dictionary<Guid, TeamMatchCompensationEntry> pendingCompensations = new();
@@ -40,6 +41,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose = null,
         Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit = null,
         Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null,
+        Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation = null,
         ILogger<PostgresLobbyInvitationRegistry>? logger = null)
     {
         this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
@@ -51,6 +53,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         this.afterTransactionDispose = afterTransactionDispose;
         this.afterTeamMatchRotationCommit = afterTeamMatchRotationCommit;
         this.beforeTeamMatchRotationReconcile = beforeTeamMatchRotationReconcile;
+        this.beforeTeamMatchRotationOperation = beforeTeamMatchRotationOperation;
         this.logger = logger;
     }
 
@@ -1269,6 +1272,13 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 LobbyInvitationMode.TeamMatch,
                 matchId);
             MultiplayerPrestartRules.ValidateUserId(userId);
+            if (rooms.IsRegistryManagedV2RotationActive(matchId))
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Conflict,
+                    Error: "A Team Match invitation rotation is already in progress.");
+            }
+
             var session = await this.OpenLockedSessionAsync(cancellationToken);
             TeamMatchInvitationRotationLease? lease = null;
             LobbyInvitationIssueResult? issued = null;
@@ -1341,6 +1351,13 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 }
 
                 var now = this.GetCurrentTime();
+                if (this.beforeTeamMatchRotationOperation is not null)
+                {
+                    await this.beforeTeamMatchRotationOperation(
+                        lease,
+                        cancellationToken);
+                }
+
                 var request = TeamMatchInvitationPolicy.RotationRequest(
                     lease,
                     now);
@@ -1378,7 +1395,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         Error: "The Team Match invitation admission deadline has elapsed.");
                 }
 
-                if (!rooms.MarkRegistryManagedV2RotationAmbiguous(
+                if (!rooms.PublishRegistryManagedV2RotationCandidate(
                         lease,
                         issued.Invitation!.InvitationId))
                 {
@@ -1429,9 +1446,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     catch
                     {
                         retainedAmbiguity =
-                            rooms.MarkRegistryManagedV2RotationAmbiguous(
-                                lease,
-                                issued.Invitation!.InvitationId);
+                            rooms.MarkRegistryManagedV2RotationUnresolved(
+                                lease);
                         throw new LobbyInvitationStorageException(
                             "The Team Match rotation commit outcome is unresolved.");
                     }
@@ -1466,9 +1482,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     }
 
                     retainedAmbiguity =
-                        rooms.MarkRegistryManagedV2RotationAmbiguous(
-                            lease,
-                            issued.Invitation.InvitationId);
+                        rooms.MarkRegistryManagedV2RotationUnresolved(lease);
                     throw new LobbyInvitationStorageException(
                         "The Team Match rotation commit outcome is unresolved.");
                 }
@@ -1477,6 +1491,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         lease,
                         issued.Invitation!.InvitationId))
                 {
+                    retainedAmbiguity =
+                        rooms.MarkRegistryManagedV2RotationUnresolved(lease);
                     throw new LobbyInvitationStorageException(
                         "The Team Match rotation could not be published locally.");
                 }
@@ -1489,7 +1505,13 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             catch (Exception failure)
             {
                 operationFailure = failure;
-                throw;
+                if (failure is LobbyInvitationStorageException)
+                {
+                    throw;
+                }
+
+                throw new LobbyInvitationStorageException(
+                    "The Team Match invitation rotation operation failed.");
             }
             finally
             {
@@ -1511,6 +1533,12 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     && lease is not null)
                 {
                     rooms.RollbackRegistryManagedV2Rotation(lease);
+                }
+                else if (!completed
+                    && retainedAmbiguity
+                    && lease is not null)
+                {
+                    rooms.MarkRegistryManagedV2RotationUnresolved(lease);
                 }
 
                 if (cleanupFailure is not null

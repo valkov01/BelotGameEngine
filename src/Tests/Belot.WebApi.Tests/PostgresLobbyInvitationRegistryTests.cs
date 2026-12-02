@@ -1649,23 +1649,27 @@ public sealed class PostgresLobbyInvitationRegistryTests
             creation,
             rooms).CreateAsync("host", new CreateTeamMatchRequest());
         var cleanupAttempts = 0;
-        var commitAttempts = 0;
+        var operationAttempts = 0;
         var rotationRegistry = context.CreateRegistry(
             new DeterministicRandom(
                 new[] { 752, 753 },
                 initialFillSequence: 750),
-            commit: (transaction, cancellationToken) =>
-                Interlocked.Increment(ref commitAttempts) == 1
-                    ? Task.FromException(
-                        new InvalidOperationException(
-                            "commit failed before acknowledgement"))
-                    : transaction.CommitAsync(cancellationToken),
             afterTransactionDispose: (_, _) =>
             {
                 if (Interlocked.Increment(ref cleanupAttempts) == 1)
                 {
                     throw new InvalidOperationException(
                         "private cleanup detail");
+                }
+
+                return Task.CompletedTask;
+            },
+            beforeTeamMatchRotationOperation: (_, _) =>
+            {
+                if (Interlocked.Increment(ref operationAttempts) == 1)
+                {
+                    throw new InvalidOperationException(
+                        "operation failed before commit");
                 }
 
                 return Task.CompletedTask;
@@ -1761,17 +1765,37 @@ public sealed class PostgresLobbyInvitationRegistryTests
             () => rotation.RotateAsync(
                 created.Lobby!.MatchId,
                 "host"));
+        var recoveryStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var continueRecovery = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
         rotationRegistry = context.CreateRegistry(
             new DeterministicRandom(
                 new[] { 764 },
-                initialFillSequence: 780));
+                initialFillSequence: 780),
+            beforeTeamMatchRotationReconcile: async (_, cancellationToken) =>
+            {
+                if (recoveryStarted.TrySetResult())
+                {
+                    await continueRecovery.Task.WaitAsync(cancellationToken);
+                }
+            });
         rotation = new TeamMatchCoordinatedRotationService(
             rotationRegistry,
             rooms);
-
-        var recovered = await rotation.RotateAsync(
+        var recovering = rotation.RotateAsync(
             created.Lobby.MatchId,
             "host");
+        await recoveryStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var competingRecovery = await rotation.RotateAsync(
+            created.Lobby.MatchId,
+            "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Conflict,
+            competingRecovery.Status);
+        continueRecovery.TrySetResult();
+
+        var recovered = await recovering;
 
         Assert.Equal(
             TeamMatchInvitationRotationStatus.Success,
@@ -1811,7 +1835,7 @@ public sealed class PostgresLobbyInvitationRegistryTests
             TaskCreationOptions.RunContinuationsAsynchronously);
         var rotationRegistry = context.CreateRegistry(
             new DeterministicRandom(
-                new[] { 772 },
+                new[] { 772, 773 },
                 initialFillSequence: 800),
             afterTeamMatchRotationCommit: async (issued, cancellationToken) =>
             {
@@ -1825,6 +1849,14 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 "host");
         var issued = await committed.Task.WaitAsync(
             TimeSpan.FromSeconds(10));
+        var competing = await new TeamMatchCoordinatedRotationService(
+            rotationRegistry,
+            rooms).RotateAsync(
+                created.Lobby.MatchId,
+                "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Conflict,
+            competing.Status);
 
         var admission = await new TeamMatchCoordinatedAdmissionService(
             rotationRegistry,
@@ -1850,6 +1882,14 @@ public sealed class PostgresLobbyInvitationRegistryTests
             new TeamMatchSeatAddress(1, PlayerPosition.West),
             rooms.Get(created.Lobby.MatchId, "handoff-user")
                 .Lobby!.YourSeat);
+        var fresh = await new TeamMatchCoordinatedRotationService(
+            rotationRegistry,
+            rooms).RotateAsync(
+                created.Lobby.MatchId,
+                "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            fresh.Status);
     }
 
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)
@@ -2002,7 +2042,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
             Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null,
             Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose = null,
             Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit = null,
-            Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null)
+            Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null,
+            Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation = null)
         {
             if (settings is null && maxAllocationAttempts is not null)
             {
@@ -2026,7 +2067,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 beforeCompensate,
                 afterTransactionDispose,
                 afterTeamMatchRotationCommit,
-                beforeTeamMatchRotationReconcile);
+                beforeTeamMatchRotationReconcile,
+                beforeTeamMatchRotationOperation);
         }
 
         public LobbyInvitationRequest Request(
