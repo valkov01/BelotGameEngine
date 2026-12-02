@@ -407,7 +407,11 @@ internal sealed partial class TeamMatchLobbyService
         lock (this.gate)
         {
             var room = this.Find(invitation.TargetId);
-            return this.ValidateRegistryManagedAdmission(room, invitation, revalidateInvitation)
+            return this.ValidateRegistryManagedAdmission(
+                room,
+                invitation,
+                revalidateInvitation,
+                room?.InvitationRotationCandidateId)
                 ? new TeamMatchInvitationAdmissionResult(
                     TeamMatchInvitationAdmissionStatus.Success,
                     BuildSeatPreview(room!, userId))
@@ -436,7 +440,11 @@ internal sealed partial class TeamMatchLobbyService
         lock (this.gate)
         {
             var room = this.Find(invitation.TargetId);
-            if (!this.ValidateRegistryManagedAdmission(room, invitation, revalidateInvitation))
+            if (!this.ValidateRegistryManagedAdmission(
+                    room,
+                    invitation,
+                    revalidateInvitation,
+                    room?.InvitationRotationCandidateId))
             {
                 return new TeamMatchInvitationAdmissionResult(
                     TeamMatchInvitationAdmissionStatus.NotFound);
@@ -610,6 +618,8 @@ internal sealed partial class TeamMatchLobbyService
             if (room is null
                 || room.InvitationRotationAttemptId != lease.AttemptId
                 || room.InvitationId != lease.InvitationId
+                || room.InvitationRotationCandidateId is not null
+                    && room.InvitationRotationCandidateId != invitationId
                 || room.InvitationOwnerGeneration != lease.OwnerGeneration
                 || room.WaitingDeadlineAt != lease.WaitingDeadlineAt
                 || room.HostId != lease.HostUserId
@@ -636,7 +646,10 @@ internal sealed partial class TeamMatchLobbyService
             var room = this.Find(lease.MatchId);
             if (room is null
                 || room.InvitationRotationAttemptId != lease.AttemptId
-                || room.InvitationId != lease.InvitationId)
+                || room.InvitationId != lease.InvitationId
+                || room.InvitationOwnerGeneration != lease.OwnerGeneration
+                || room.WaitingDeadlineAt != lease.WaitingDeadlineAt
+                || room.HostId != lease.HostUserId)
             {
                 return false;
             }
@@ -1336,7 +1349,8 @@ internal sealed partial class TeamMatchLobbyService
     private bool ValidateRegistryManagedAdmission(
         RoomState? room,
         LobbyInvitationRecord invitation,
-        Func<bool>? revalidateInvitation)
+        Func<bool>? revalidateInvitation,
+        Guid? alternateInvitationId = null)
     {
         if (room is null
             || invitation.Mode != LobbyInvitationMode.TeamMatch
@@ -1353,7 +1367,8 @@ internal sealed partial class TeamMatchLobbyService
             || room.LifecycleVersion != TeamMatchLobbyLifecycleVersion.V2
             || room.LifecycleState != TeamMatchLobbyLifecycleState.Waiting
             || room.Game != null
-            || room.InvitationId != invitation.InvitationId
+            || (room.InvitationId != invitation.InvitationId
+                && alternateInvitationId != invitation.InvitationId)
             || room.WaitingDeadlineAt != invitation.AdmissionExpiresAt
             || invitation.ReservationExpiresAt is not null)
         {

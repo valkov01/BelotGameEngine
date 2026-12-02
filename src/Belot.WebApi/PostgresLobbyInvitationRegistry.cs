@@ -24,6 +24,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     private readonly Func<NpgsqlTransaction, CancellationToken, Task>? commit;
     private readonly Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate;
     private readonly Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose;
+    private readonly Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit;
+    private readonly Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile;
     private readonly ILogger<PostgresLobbyInvitationRegistry>? logger;
     private readonly object compensationGate = new();
     private readonly Dictionary<Guid, TeamMatchCompensationEntry> pendingCompensations = new();
@@ -36,6 +38,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         Func<NpgsqlTransaction, CancellationToken, Task>? commit = null,
         Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null,
         Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose = null,
+        Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit = null,
+        Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null,
         ILogger<PostgresLobbyInvitationRegistry>? logger = null)
     {
         this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
@@ -45,6 +49,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         this.commit = commit;
         this.beforeCompensate = beforeCompensate;
         this.afterTransactionDispose = afterTransactionDispose;
+        this.afterTeamMatchRotationCommit = afterTeamMatchRotationCommit;
+        this.beforeTeamMatchRotationReconcile = beforeTeamMatchRotationReconcile;
         this.logger = logger;
     }
 
@@ -1268,6 +1274,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             LobbyInvitationIssueResult? issued = null;
             var completed = false;
             var retainedAmbiguity = false;
+            Exception? operationFailure = null;
             try
             {
                 var begin = rooms.BeginRegistryManagedV2Rotation(
@@ -1282,14 +1289,22 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 if (lease.CandidateInvitationId is { } candidateId)
                 {
                     retainedAmbiguity = true;
-                    var active = await this.FindActiveAsync(
+                    if (this.beforeTeamMatchRotationReconcile is not null)
+                    {
+                        await this.beforeTeamMatchRotationReconcile(
+                            lease,
+                            cancellationToken);
+                    }
+
+                    var active = await this.FindExactActiveTeamMatchAsync(
+                        lease,
                         session.Connection,
                         session.Transaction,
-                        LobbyInvitationMode.TeamMatch,
-                        lease.MatchId,
-                        this.GetCurrentTime(),
                         cancellationToken);
-                    if (active?.InvitationId == candidateId)
+                    if (MatchesTeamMatchRotation(
+                            active,
+                            lease,
+                            candidateId))
                     {
                         if (!rooms.CompleteRegistryManagedV2Rotation(
                                 lease,
@@ -1299,7 +1314,10 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                                 "The Team Match rotation recovery could not be published locally.");
                         }
                     }
-                    else if (active?.InvitationId == lease.InvitationId)
+                    else if (MatchesTeamMatchRotation(
+                            active,
+                            lease,
+                            lease.InvitationId))
                     {
                         rooms.RollbackRegistryManagedV2Rotation(lease);
                     }
@@ -1360,16 +1378,47 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         Error: "The Team Match invitation admission deadline has elapsed.");
                 }
 
+                if (!rooms.MarkRegistryManagedV2RotationAmbiguous(
+                        lease,
+                        issued.Invitation!.InvitationId))
+                {
+                    throw new LobbyInvitationStorageException(
+                        "The Team Match rotation candidate could not be published locally.");
+                }
+
                 try
                 {
                     await (this.commit is null
                         ? session.Transaction.CommitAsync(cancellationToken)
                         : this.commit(session.Transaction, cancellationToken));
+
+                    if (this.afterTeamMatchRotationCommit is not null)
+                    {
+                        await this.afterTeamMatchRotationCommit(
+                            issued,
+                            cancellationToken);
+                    }
                 }
                 catch
                 {
                     await DisposeRotationSessionAsync(session);
                     session = null!;
+                    if (this.beforeTeamMatchRotationReconcile is not null)
+                    {
+                        try
+                        {
+                            await this.beforeTeamMatchRotationReconcile(
+                                lease,
+                                CancellationToken.None);
+                        }
+                        catch
+                        {
+                            retainedAmbiguity = true;
+                            throw new LobbyInvitationStorageException(
+                                "The Team Match rotation commit outcome is unresolved.");
+                        }
+                    }
+
                     LobbyInvitationRecord? current;
                     try
                     {
@@ -1387,11 +1436,14 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                             "The Team Match rotation commit outcome is unresolved.");
                     }
 
-                    if (current?.InvitationId == issued.Invitation!.InvitationId)
+                    if (MatchesTeamMatchRotation(
+                            current,
+                            lease,
+                            issued.Invitation!.InvitationId))
                     {
                         if (!rooms.CompleteRegistryManagedV2Rotation(
                                 lease,
-                                current.InvitationId))
+                                current!.InvitationId))
                         {
                             throw new LobbyInvitationStorageException(
                                 "The Team Match rotation could not be published locally.");
@@ -1403,9 +1455,22 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                             issued);
                     }
 
-                    rooms.RollbackRegistryManagedV2Rotation(lease);
+                    if (MatchesTeamMatchRotation(
+                            current,
+                            lease,
+                            lease.InvitationId))
+                    {
+                        rooms.RollbackRegistryManagedV2Rotation(lease);
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match invitation rotation commit failed.");
+                    }
+
+                    retainedAmbiguity =
+                        rooms.MarkRegistryManagedV2RotationAmbiguous(
+                            lease,
+                            issued.Invitation.InvitationId);
                     throw new LobbyInvitationStorageException(
-                        "The Team Match invitation rotation commit failed.");
+                        "The Team Match rotation commit outcome is unresolved.");
                 }
 
                 if (!rooms.CompleteRegistryManagedV2Rotation(
@@ -1421,17 +1486,23 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     TeamMatchInvitationRotationStatus.Success,
                     issued);
             }
+            catch (Exception failure)
+            {
+                operationFailure = failure;
+                throw;
+            }
             finally
             {
+                LobbyInvitationStorageException? cleanupFailure = null;
                 if (session is not null)
                 {
                     try
                     {
                         await session.DisposeAsync();
                     }
-                    catch (LobbyInvitationStorageException)
-                        when (completed)
+                    catch (LobbyInvitationStorageException failure)
                     {
+                        cleanupFailure = failure;
                     }
                 }
 
@@ -1440,6 +1511,13 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     && lease is not null)
                 {
                     rooms.RollbackRegistryManagedV2Rotation(lease);
+                }
+
+                if (cleanupFailure is not null
+                    && !completed
+                    && operationFailure is null)
+                {
+                    throw cleanupFailure;
                 }
             }
         });
@@ -1473,6 +1551,51 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             }
         }
     }
+
+    private async Task<LobbyInvitationRecord?> FindExactActiveTeamMatchAsync(
+        TeamMatchInvitationRotationLease lease,
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        var active = await this.FindActiveAsync(
+            connection,
+            transaction,
+            LobbyInvitationMode.TeamMatch,
+            lease.MatchId,
+            this.GetCurrentTime(),
+            cancellationToken);
+        return active is not null
+            && string.Equals(
+                active.TargetId,
+                lease.MatchId,
+                StringComparison.Ordinal)
+            && string.Equals(
+                active.OwnerGeneration,
+                lease.OwnerGeneration,
+                StringComparison.Ordinal)
+            && active.Mode == LobbyInvitationMode.TeamMatch
+            && active.AdmissionExpiresAt == lease.WaitingDeadlineAt
+            ? active
+            : null;
+    }
+
+    private static bool MatchesTeamMatchRotation(
+        LobbyInvitationRecord? record,
+        TeamMatchInvitationRotationLease lease,
+        Guid invitationId) =>
+        record is not null
+        && record.InvitationId == invitationId
+        && record.Mode == LobbyInvitationMode.TeamMatch
+        && string.Equals(
+            record.TargetId,
+            lease.MatchId,
+            StringComparison.Ordinal)
+        && string.Equals(
+            record.OwnerGeneration,
+            lease.OwnerGeneration,
+            StringComparison.Ordinal)
+        && record.AdmissionExpiresAt == lease.WaitingDeadlineAt;
 
     private static async Task DisposeRotationSessionAsync(
         LockedSession session)
