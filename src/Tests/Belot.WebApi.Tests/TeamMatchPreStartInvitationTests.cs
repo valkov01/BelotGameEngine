@@ -177,6 +177,43 @@ public sealed class TeamMatchPreStartInvitationTests : IDisposable
             url + "/invitations/" + internalInvite.InvitationId + "/accept",
             invited);
         Assert.Equal(HttpStatusCode.Conflict, accept.StatusCode);
+        using var inviteReplacement = await Send(
+            configuredClient,
+            HttpMethod.Post,
+            url + "/organizer/invite-replacement",
+            host,
+            new
+            {
+                table = 2,
+                seat = PlayerPosition.West,
+                userId = "other",
+            });
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            inviteReplacement.StatusCode);
+        using var kick = await Send(
+            configuredClient,
+            HttpMethod.Post,
+            url + "/organizer/kick",
+            host,
+            new
+            {
+                table = 1,
+                seat = PlayerPosition.South,
+            });
+        Assert.Equal(HttpStatusCode.Conflict, kick.StatusCode);
+        using var assignBot = await Send(
+            configuredClient,
+            HttpMethod.Post,
+            url + "/organizer/assign-replacement-bot",
+            host,
+            new
+            {
+                table = 2,
+                seat = PlayerPosition.West,
+                botProfileId = "random",
+            });
+        Assert.Equal(HttpStatusCode.Conflict, assignBot.StatusCode);
         Assert.Equal(
             TeamMatchLobbyStatus.Forbidden,
             rooms.Get(created.Lobby.MatchId, invited).Status);

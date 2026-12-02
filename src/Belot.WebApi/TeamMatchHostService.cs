@@ -205,6 +205,27 @@ internal sealed partial class TeamMatchLobbyService
     public TeamMatchHostResult Kick(
         string matchId, string userId, KickTeamMatchPlayerRequest? request)
     {
+        if (this.IsRegistryManaged(matchId))
+        {
+            return ConflictHost(
+                "Use the coordinated Team Match replacement path.");
+        }
+
+        return this.KickCore(matchId, userId, request);
+    }
+
+    internal TeamMatchHostResult KickRegistryManagedLive(
+        string matchId,
+        string userId,
+        KickTeamMatchPlayerRequest? request) =>
+        this.KickCore(matchId, userId, request, requireRegistryManaged: true);
+
+    private TeamMatchHostResult KickCore(
+        string matchId,
+        string userId,
+        KickTeamMatchPlayerRequest? request,
+        bool requireRegistryManaged = false)
+    {
         if (request == null || !ValidSeat(request.Table, request.Seat))
         {
             return InvalidHost("Choose a fixed table and seat.");
@@ -219,6 +240,19 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var room = this.rooms[matchId];
+            if (requireRegistryManaged != room.RegistryManaged)
+            {
+                return ConflictHost(
+                    "This replacement path does not own the Team Match.");
+            }
+
+            if (room.RegistryManaged
+                && !IsActiveRegistryManagedLiveMatch(room))
+            {
+                return ConflictHost(
+                    "Live replacement is available only for an unfinished started match.");
+            }
+
             if (room.Game == null)
             {
                 return ConflictHost("A participant can be substituted only after the match begins.");
@@ -285,6 +319,31 @@ internal sealed partial class TeamMatchLobbyService
     public TeamMatchHostResult InviteReplacement(
         string matchId, string userId, InviteTeamMatchReplacementRequest? request)
     {
+        if (this.IsRegistryManaged(matchId))
+        {
+            return ConflictHost(
+                "Use the coordinated Team Match replacement path.");
+        }
+
+        return this.InviteReplacementCore(matchId, userId, request);
+    }
+
+    internal TeamMatchHostResult InviteRegistryManagedLiveReplacement(
+        string matchId,
+        string userId,
+        InviteTeamMatchReplacementRequest? request) =>
+        this.InviteReplacementCore(
+            matchId,
+            userId,
+            request,
+            requireRegistryManaged: true);
+
+    private TeamMatchHostResult InviteReplacementCore(
+        string matchId,
+        string userId,
+        InviteTeamMatchReplacementRequest? request,
+        bool requireRegistryManaged = false)
+    {
         if (request == null || !ValidSeat(request.Table, request.Seat)
             || string.IsNullOrWhiteSpace(request.UserId) || request.UserId.Length > 128)
         {
@@ -300,6 +359,19 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var room = this.rooms[matchId];
+            if (requireRegistryManaged != room.RegistryManaged)
+            {
+                return ConflictHost(
+                    "This replacement path does not own the Team Match.");
+            }
+
+            if (room.RegistryManaged
+                && !IsActiveRegistryManagedLiveMatch(room))
+            {
+                return ConflictHost(
+                    "Live replacement is available only for an unfinished started match.");
+            }
+
             if (room.Game == null)
             {
                 return ConflictHost("Use prestart reservations in the lobby.");
@@ -357,9 +429,11 @@ internal sealed partial class TeamMatchLobbyService
                         ? room.PreStartInvitations.Values
                         : Enumerable.Empty<TeamMatchReplacementInvitationInternal>();
                     return prestart
-                    .Concat(room.RegistryManaged
-                        ? Enumerable.Empty<TeamMatchReplacementInvitationInternal>()
-                        : room.ReplacementInvitations.Values)
+                    .Concat(!room.RegistryManaged
+                            || (includeRegistryManaged
+                                && IsActiveRegistryManagedLiveMatch(room))
+                        ? room.ReplacementInvitations.Values
+                        : Enumerable.Empty<TeamMatchReplacementInvitationInternal>())
                     .Where(invite => invite.UserId == userId)
                     .Select(invite => PublicInvite(room, invite));
                 }).ToArray();
@@ -455,6 +529,88 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
+    internal TeamMatchHostResult AcceptRegistryManagedLiveReplacement(
+        string matchId,
+        string userId,
+        string invitationId)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            if (room is null)
+            {
+                return new TeamMatchHostResult(
+                    TeamMatchLobbyStatus.NotFound);
+            }
+
+            if (!room.RegistryManaged
+                || !IsActiveRegistryManagedLiveMatch(room)
+                || room.Actions is null)
+            {
+                return ConflictHost(
+                    "Live replacement is unavailable for this Team Match.");
+            }
+
+            if (string.IsNullOrWhiteSpace(invitationId)
+                || IsMember(room, userId))
+            {
+                return ConflictHost(
+                    "This invitation cannot be accepted.");
+            }
+
+            var pending = room.ReplacementInvitations.FirstOrDefault(pair =>
+                string.Equals(
+                    pair.Value.Id,
+                    invitationId,
+                    StringComparison.Ordinal)
+                && string.Equals(
+                    pair.Value.UserId,
+                    userId,
+                    StringComparison.Ordinal));
+            if (pending.Value is null)
+            {
+                return new TeamMatchHostResult(
+                    TeamMatchLobbyStatus.Forbidden);
+            }
+
+            var seat = FindSeat(
+                room,
+                pending.Value.Table,
+                pending.Value.Seat)!;
+            if (seat.UserId is not null
+                || !string.Equals(
+                    seat.ReservedUserId,
+                    userId,
+                    StringComparison.Ordinal))
+            {
+                room.ReplacementInvitations.Remove(pending.Key);
+                return ConflictHost(
+                    "The replacement seat is no longer available.");
+            }
+
+            room.Actions.AssignForTrustedCoordinator(
+                pending.Value.Table,
+                pending.Value.Seat,
+                userId);
+            seat.UserId = userId;
+            seat.BotProfileId = null;
+            seat.ReservedUserId = null;
+            room.BotPlayers.Remove(
+                (pending.Value.Table, pending.Value.Seat));
+            room.ReplacementInvitations.Remove(pending.Key);
+            this.IncrementBotSeatVersion(
+                room,
+                pending.Value.Table,
+                pending.Value.Seat);
+            this.ScheduleAssignedBots(
+                room,
+                pending.Value.Table);
+            return new TeamMatchHostResult(
+                TeamMatchLobbyStatus.Success,
+                Lobby: View(room, userId));
+        }
+    }
+
     internal TeamMatchHostResult AcceptRegistryManagedPrestartInvitation(
         LobbyInvitationRecord invitation,
         string userId,
@@ -536,8 +692,45 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
+    internal bool IsRegistryManagedLive(string matchId)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            return room is not null && IsActiveRegistryManagedLiveMatch(room);
+        }
+    }
+
     public TeamMatchHostResult AssignReplacementBot(
         string matchId, string userId, AssignTeamMatchReplacementBotRequest? request)
+    {
+        if (this.IsRegistryManaged(matchId))
+        {
+            return ConflictHost(
+                "Use the coordinated Team Match replacement path.");
+        }
+
+        return this.AssignReplacementBotCore(
+            matchId,
+            userId,
+            request);
+    }
+
+    internal TeamMatchHostResult AssignRegistryManagedLiveReplacementBot(
+        string matchId,
+        string userId,
+        AssignTeamMatchReplacementBotRequest? request) =>
+        this.AssignReplacementBotCore(
+            matchId,
+            userId,
+            request,
+            requireRegistryManaged: true);
+
+    private TeamMatchHostResult AssignReplacementBotCore(
+        string matchId,
+        string userId,
+        AssignTeamMatchReplacementBotRequest? request,
+        bool requireRegistryManaged = false)
     {
         if (request == null || !ValidSeat(request.Table, request.Seat)
             || string.IsNullOrWhiteSpace(request.BotProfileId)
@@ -555,6 +748,19 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var room = this.rooms[matchId];
+            if (requireRegistryManaged != room.RegistryManaged)
+            {
+                return ConflictHost(
+                    "This replacement path does not own the Team Match.");
+            }
+
+            if (room.RegistryManaged
+                && !IsActiveRegistryManagedLiveMatch(room))
+            {
+                return ConflictHost(
+                    "Live replacement is available only for an unfinished started match.");
+            }
+
             if (room.Game == null)
             {
                 return ConflictHost("Use lobby bot assignments before match start.");
@@ -575,6 +781,22 @@ internal sealed partial class TeamMatchLobbyService
             return new TeamMatchHostResult(
                 TeamMatchLobbyStatus.Success, Lobby: View(room, userId));
         }
+    }
+
+    private static bool IsActiveRegistryManagedLiveMatch(
+        RoomState room)
+    {
+        if (!room.RegistryManaged
+            || room.LifecycleVersion != TeamMatchLobbyLifecycleVersion.V2
+            || room.LifecycleState != TeamMatchLobbyLifecycleState.Started
+            || room.Game is null)
+        {
+            return false;
+        }
+
+        RefreshLifecycleCompletion(room);
+        return room.LifecycleState == TeamMatchLobbyLifecycleState.Started
+            && !room.Game.IsFinished;
     }
 
     /// <summary>Any current player can see only the server-approved Barometer projection.</summary>

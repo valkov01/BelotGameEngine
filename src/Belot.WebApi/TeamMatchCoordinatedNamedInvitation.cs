@@ -42,6 +42,15 @@ internal sealed class TeamMatchCoordinatedNamedInvitationService
                 this.rooms.AcceptReplacement(matchId, userId, invitationId));
         }
 
+        if (this.rooms.IsRegistryManagedLive(matchId))
+        {
+            return Task.FromResult(
+                this.rooms.AcceptRegistryManagedLiveReplacement(
+                    matchId,
+                    userId,
+                    invitationId));
+        }
+
         return this.invitations() switch
         {
             InMemoryLobbyInvitationRegistry memory =>

@@ -2282,6 +2282,90 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 .Select(invite => invite.InvitationId));
     }
 
+    [PostgresInvitationFact]
+    public async Task RegistryManagedLiveReplacementWorksAfterOrdinaryClosure()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+                new DeterministicRandom(
+                    new[] { 821 },
+                    initialFillSequence: 850));
+        var created = await new TeamMatchCoordinatedCreationService(
+                registry,
+                rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        for (var table = 1; table <= 2; table++)
+        {
+                foreach (var seat in new[]
+                         {
+                             PlayerPosition.South,
+                             PlayerPosition.East,
+                             PlayerPosition.North,
+                             PlayerPosition.West,
+                         })
+                {
+                    if (table == 1 && seat == PlayerPosition.South)
+                    {
+                        continue;
+                    }
+
+                    Assert.Equal(
+                        TeamMatchLobbyStatus.Success,
+                        rooms.SetBot(
+                            created.Lobby!.MatchId,
+                            "host",
+                            new SetTeamMatchBotRequest(
+                                table,
+                                seat,
+                                "random")).Status);
+                }
+        }
+
+        var begin = rooms.BeginStart(
+                created.Lobby!.MatchId,
+                "host");
+        var lease = Assert.IsType<TeamMatchStartLease>(begin.Lease);
+        var game = new TeamMatchCoreCoordinator(4, 12);
+        Assert.True(rooms.CompleteStart(
+                lease,
+                game,
+                new TeamMatchSeatActionBoundary(
+                    game,
+                    lease.HumanSeats)));
+        await registry.CloseAdmissionAsync(
+                LobbyInvitationMode.TeamMatch,
+                created.Lobby.MatchId);
+        context.Advance(TeamMatchLobbyService.WaitingLifetime);
+
+        var invite = rooms.InviteRegistryManagedLiveReplacement(
+                created.Lobby.MatchId,
+                "host",
+                new InviteTeamMatchReplacementRequest(
+                    2,
+                    PlayerPosition.South,
+                    "replacement"));
+        Assert.Equal(TeamMatchLobbyStatus.Success, invite.Status);
+        var accepted =
+                await new TeamMatchCoordinatedNamedInvitationService(
+                    registry,
+                    rooms).AcceptAsync(
+                        created.Lobby.MatchId,
+                        "replacement",
+                        invite.Invitation!.InvitationId);
+
+        Assert.Equal(TeamMatchLobbyStatus.Success, accepted.Status);
+        Assert.Equal(
+                new TeamMatchSeatAddress(2, PlayerPosition.South),
+                rooms.Get(
+                    created.Lobby.MatchId,
+                    "replacement").Lobby!.YourSeat);
+        Assert.Equal(
+                TeamMatchLobbyStatus.Success,
+                rooms.GetPrivateGame(
+                    created.Lobby.MatchId,
+                    "replacement").Status);
+    }
+
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)
     {
         var setRoleSql = authenticated ? "SET ROLE authenticated;" : "SET ROLE anon;";
