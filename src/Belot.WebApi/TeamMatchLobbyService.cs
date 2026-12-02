@@ -252,9 +252,13 @@ internal sealed partial class TeamMatchLobbyService
 
         public string? InvitationOwnerGeneration { get; init; }
 
-        public Guid? InvitationId { get; init; }
+        public Guid? InvitationId { get; set; }
 
         public Guid? CreationAttemptId { get; init; }
+
+        public Guid? InvitationRotationAttemptId { get; set; }
+
+        public Guid? InvitationRotationCandidateId { get; set; }
 
         public required string HostId { get; init; }
 
@@ -469,6 +473,195 @@ internal sealed partial class TeamMatchLobbyService
             return new TeamMatchInvitationAdmissionResult(
                 TeamMatchInvitationAdmissionStatus.Success,
                 BuildSeatPreview(room, userId));
+        }
+    }
+
+    internal TeamMatchInvitationRotationResult BeginRegistryManagedV2Rotation(
+        string matchId,
+        string userId)
+    {
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        LobbyInvitationRules.EnsureValidTarget(
+            LobbyInvitationMode.TeamMatch,
+            matchId);
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            if (room is null)
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.NotFound);
+            }
+
+            if (!IsMember(room, userId))
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Forbidden);
+            }
+
+            if (!string.Equals(
+                    room.HostId,
+                    userId,
+                    StringComparison.Ordinal))
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Forbidden);
+            }
+
+            if (room.InvitationRotationAttemptId is not null
+                && room.InvitationRotationCandidateId is not null
+                && room.InvitationId is not null
+                && room.InvitationOwnerGeneration is not null)
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Success,
+                    Lease: new TeamMatchInvitationRotationLease(
+                        room.Id,
+                        room.HostId,
+                        room.InvitationOwnerGeneration,
+                        room.InvitationId.Value,
+                        room.InvitationRotationAttemptId.Value,
+                        room.WaitingDeadlineAt,
+                        room.InvitationRotationCandidateId.Value));
+            }
+
+            if (!room.RegistryManaged
+                || room.LifecycleVersion != TeamMatchLobbyLifecycleVersion.V2
+                || room.InvitationId is null
+                || room.InvitationOwnerGeneration is null
+                || room.Game != null
+                || room.LifecycleState != TeamMatchLobbyLifecycleState.Waiting
+                || this.timeProvider.GetUtcNow() >= room.WaitingDeadlineAt
+                || room.InvitationRotationAttemptId is not null)
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Conflict,
+                    Error: "The Team Match invitation cannot be regenerated in its current state.");
+            }
+
+            var attemptId = Guid.NewGuid();
+            room.InvitationRotationAttemptId = attemptId;
+            var lease = new TeamMatchInvitationRotationLease(
+                room.Id,
+                room.HostId,
+                room.InvitationOwnerGeneration,
+                room.InvitationId.Value,
+                attemptId,
+                room.WaitingDeadlineAt);
+            return new TeamMatchInvitationRotationResult(
+                TeamMatchInvitationRotationStatus.Success,
+                Lease: lease);
+        }
+    }
+
+    internal TeamMatchInvitationRotationResult RotateRegistryManagedV2(
+        string matchId,
+        string userId,
+        Func<TeamMatchInvitationRotationLease, LobbyInvitationIssueResult> rotate)
+    {
+        ArgumentNullException.ThrowIfNull(rotate);
+        var begin = this.BeginRegistryManagedV2Rotation(matchId, userId);
+        if (begin.Status != TeamMatchInvitationRotationStatus.Success)
+        {
+            return begin;
+        }
+
+        var lease = begin.Lease!;
+        try
+        {
+            var issued = rotate(lease);
+            if (!issued.IsIssued)
+            {
+                this.RollbackRegistryManagedV2Rotation(lease);
+                return new TeamMatchInvitationRotationResult(
+                    issued.Status == LobbyInvitationIssueStatus.Exhausted
+                        ? TeamMatchInvitationRotationStatus.AllocationFailed
+                        : TeamMatchInvitationRotationStatus.Conflict,
+                    issued);
+            }
+
+            if (!this.CompleteRegistryManagedV2Rotation(
+                    lease,
+                    issued.Invitation!.InvitationId))
+            {
+                throw new InvalidOperationException(
+                    "The Team Match rotation attempt is no longer owned.");
+            }
+
+            return new TeamMatchInvitationRotationResult(
+                TeamMatchInvitationRotationStatus.Success,
+                issued);
+        }
+        catch
+        {
+            this.RollbackRegistryManagedV2Rotation(lease);
+            throw;
+        }
+    }
+
+    internal bool CompleteRegistryManagedV2Rotation(
+        TeamMatchInvitationRotationLease lease,
+        Guid invitationId)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var room = this.Find(lease.MatchId);
+            if (room is null
+                || room.InvitationRotationAttemptId != lease.AttemptId
+                || room.InvitationId != lease.InvitationId
+                || room.InvitationOwnerGeneration != lease.OwnerGeneration
+                || room.WaitingDeadlineAt != lease.WaitingDeadlineAt
+                || room.HostId != lease.HostUserId
+                || room.LifecycleVersion != TeamMatchLobbyLifecycleVersion.V2
+                || !room.RegistryManaged)
+            {
+                return false;
+            }
+
+            room.InvitationId = invitationId;
+            room.InvitationRotationAttemptId = null;
+            room.InvitationRotationCandidateId = null;
+            return true;
+        }
+    }
+
+    internal bool MarkRegistryManagedV2RotationAmbiguous(
+        TeamMatchInvitationRotationLease lease,
+        Guid candidateInvitationId)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var room = this.Find(lease.MatchId);
+            if (room is null
+                || room.InvitationRotationAttemptId != lease.AttemptId
+                || room.InvitationId != lease.InvitationId)
+            {
+                return false;
+            }
+
+            room.InvitationRotationCandidateId = candidateInvitationId;
+            return true;
+        }
+    }
+
+    internal bool RollbackRegistryManagedV2Rotation(
+        TeamMatchInvitationRotationLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var room = this.Find(lease.MatchId);
+            if (room is null
+                || room.InvitationRotationAttemptId != lease.AttemptId)
+            {
+                return false;
+            }
+
+            room.InvitationRotationAttemptId = null;
+            room.InvitationRotationCandidateId = null;
+            return true;
         }
     }
 
@@ -1231,6 +1424,11 @@ internal sealed partial class TeamMatchLobbyService
         }
 
         this.ExpireWaiting(room);
+        if (room.InvitationRotationAttemptId is not null)
+        {
+            return "The Team Match invitation is being regenerated.";
+        }
+
         return room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting
             ? null
             : room.LifecycleState switch

@@ -394,6 +394,44 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<TeamMatchInvitationRotationResult> RotateTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string userId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        LobbyInvitationRules.EnsureValidTarget(
+            LobbyInvitationMode.TeamMatch,
+            matchId);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            return Task.FromResult(rooms.RotateRegistryManagedV2(
+                matchId,
+                userId,
+                lease =>
+                {
+                    var now = this.GetCurrentTime();
+                    var request = TeamMatchInvitationPolicy.RotationRequest(
+                        lease,
+                        now);
+                    if (request is null
+                        || !this.IsExactTeamMatchInvitation(lease, now))
+                    {
+                        return LobbyInvitationIssueResult.Failure(
+                            LobbyInvitationIssueStatus.AdmissionClosed);
+                    }
+
+                    return this.RotateLocked(
+                        request,
+                        now,
+                        lease.WaitingDeadlineAt);
+                }));
+        }
+    }
+
     internal Task<TeamMatchInvitationAdmissionResult> AdmitTeamMatchAsync(
         TeamMatchLobbyService rooms,
         string userId,
@@ -581,6 +619,30 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 expected.OwnerGeneration,
                 StringComparison.Ordinal)
             && invitation.AdmissionExpiresAt == expected.AdmissionExpiresAt;
+    }
+
+    private bool IsExactTeamMatchInvitation(
+        TeamMatchInvitationRotationLease lease,
+        DateTimeOffset now)
+    {
+        var target = new TargetKey(
+            LobbyInvitationMode.TeamMatch,
+            lease.MatchId);
+        return this.activeByTarget.TryGetValue(target, out var invitationId)
+            && invitationId == lease.InvitationId
+            && this.invitations.TryGetValue(invitationId, out var stored)
+            && stored.Record.InvitationId == lease.InvitationId
+            && stored.Record.Mode == LobbyInvitationMode.TeamMatch
+            && string.Equals(
+                stored.Record.TargetId,
+                lease.MatchId,
+                StringComparison.Ordinal)
+            && string.Equals(
+                stored.Record.OwnerGeneration,
+                lease.OwnerGeneration,
+                StringComparison.Ordinal)
+            && stored.Record.AdmissionExpiresAt == lease.WaitingDeadlineAt
+            && stored.Record.IsAdmissionOpen(now);
     }
 
     private LobbyInvitationResolution ResolveByLinkToken(string? linkToken)

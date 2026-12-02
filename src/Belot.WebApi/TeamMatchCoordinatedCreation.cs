@@ -90,6 +90,25 @@ internal static class TeamMatchInvitationPolicy
                 null),
             CodeReuseQuarantine);
     }
+
+    public static LobbyInvitationRequest? RotationRequest(
+        TeamMatchInvitationRotationLease lease,
+        DateTimeOffset now)
+    {
+        if (now >= lease.WaitingDeadlineAt)
+        {
+            return null;
+        }
+
+        return new LobbyInvitationRequest(
+            LobbyInvitationMode.TeamMatch,
+            lease.MatchId,
+            lease.OwnerGeneration,
+            new LobbyInvitationLifetimes(
+                lease.WaitingDeadlineAt - now,
+                null),
+            CodeReuseQuarantine);
+    }
 }
 
 internal sealed class TeamMatchCoordinatedCreationService(

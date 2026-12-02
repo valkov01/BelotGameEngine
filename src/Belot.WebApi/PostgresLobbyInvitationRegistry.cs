@@ -120,7 +120,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
     private async Task<LobbyInvitationIssueResult> RotateInTransactionAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, LobbyInvitationRequest request, DateTimeOffset now, CancellationToken cancellationToken,
-        DateTimeOffset? admissionDeadline = null)
+        DateTimeOffset? admissionDeadline = null,
+        TeamMatchInvitationRotationLease? exactTeamMatch = null)
     {
         await ExpireDueAsync(connection, transaction, now, cancellationToken);
 
@@ -139,6 +140,24 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         if (!existing.IsAdmissionOpen(now))
         {
             return LobbyInvitationIssueResult.Failure(LobbyInvitationIssueStatus.AdmissionClosed, existing);
+        }
+
+        if (exactTeamMatch is not null
+            && (existing.InvitationId != exactTeamMatch.InvitationId
+                || existing.Mode != LobbyInvitationMode.TeamMatch
+                || !string.Equals(
+                    existing.TargetId,
+                    exactTeamMatch.MatchId,
+                    StringComparison.Ordinal)
+                || !string.Equals(
+                    existing.OwnerGeneration,
+                    exactTeamMatch.OwnerGeneration,
+                    StringComparison.Ordinal)
+                || existing.AdmissionExpiresAt != exactTeamMatch.WaitingDeadlineAt))
+        {
+            return LobbyInvitationIssueResult.Failure(
+                LobbyInvitationIssueStatus.AdmissionClosed,
+                existing);
         }
 
         var codeRows = await ReadRelevantCodeRowsAsync(
@@ -1231,6 +1250,241 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 }
             }
         });
+
+    internal Task<TeamMatchInvitationRotationResult> RotateTeamMatchAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string userId,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(rooms);
+            LobbyInvitationRules.EnsureValidTarget(
+                LobbyInvitationMode.TeamMatch,
+                matchId);
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            var session = await this.OpenLockedSessionAsync(cancellationToken);
+            TeamMatchInvitationRotationLease? lease = null;
+            LobbyInvitationIssueResult? issued = null;
+            var completed = false;
+            var retainedAmbiguity = false;
+            try
+            {
+                var begin = rooms.BeginRegistryManagedV2Rotation(
+                    matchId,
+                    userId);
+                if (begin.Status != TeamMatchInvitationRotationStatus.Success)
+                {
+                    return begin;
+                }
+
+                lease = begin.Lease!;
+                if (lease.CandidateInvitationId is { } candidateId)
+                {
+                    retainedAmbiguity = true;
+                    var active = await this.FindActiveAsync(
+                        session.Connection,
+                        session.Transaction,
+                        LobbyInvitationMode.TeamMatch,
+                        lease.MatchId,
+                        this.GetCurrentTime(),
+                        cancellationToken);
+                    if (active?.InvitationId == candidateId)
+                    {
+                        if (!rooms.CompleteRegistryManagedV2Rotation(
+                                lease,
+                                candidateId))
+                        {
+                            throw new LobbyInvitationStorageException(
+                                "The Team Match rotation recovery could not be published locally.");
+                        }
+                    }
+                    else if (active?.InvitationId == lease.InvitationId)
+                    {
+                        rooms.RollbackRegistryManagedV2Rotation(lease);
+                    }
+                    else
+                    {
+                        retainedAmbiguity = true;
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match rotation outcome could not be reconciled.");
+                    }
+
+                    begin = rooms.BeginRegistryManagedV2Rotation(
+                        matchId,
+                        userId);
+                    if (begin.Status != TeamMatchInvitationRotationStatus.Success)
+                    {
+                        return begin;
+                    }
+
+                    lease = begin.Lease!;
+                    retainedAmbiguity = false;
+                }
+
+                var now = this.GetCurrentTime();
+                var request = TeamMatchInvitationPolicy.RotationRequest(
+                    lease,
+                    now);
+                if (request is null)
+                {
+                    rooms.RollbackRegistryManagedV2Rotation(lease);
+                    return new TeamMatchInvitationRotationResult(
+                        TeamMatchInvitationRotationStatus.Conflict,
+                        Error: "The Team Match invitation admission deadline has elapsed.");
+                }
+
+                issued = await this.RotateInTransactionAsync(
+                    session.Connection,
+                    session.Transaction,
+                    request,
+                    now,
+                    cancellationToken,
+                    lease.WaitingDeadlineAt,
+                    lease);
+                if (!issued.IsIssued)
+                {
+                    rooms.RollbackRegistryManagedV2Rotation(lease);
+                    return new TeamMatchInvitationRotationResult(
+                        issued.Status == LobbyInvitationIssueStatus.Exhausted
+                            ? TeamMatchInvitationRotationStatus.AllocationFailed
+                            : TeamMatchInvitationRotationStatus.Conflict,
+                        issued);
+                }
+
+                if (this.GetCurrentTime() >= lease.WaitingDeadlineAt)
+                {
+                    rooms.RollbackRegistryManagedV2Rotation(lease);
+                    return new TeamMatchInvitationRotationResult(
+                        TeamMatchInvitationRotationStatus.Conflict,
+                        Error: "The Team Match invitation admission deadline has elapsed.");
+                }
+
+                try
+                {
+                    await (this.commit is null
+                        ? session.Transaction.CommitAsync(cancellationToken)
+                        : this.commit(session.Transaction, cancellationToken));
+                }
+                catch
+                {
+                    await DisposeRotationSessionAsync(session);
+                    session = null!;
+                    LobbyInvitationRecord? current;
+                    try
+                    {
+                        current = await this.FindActiveTeamMatchAfterCommitAsync(
+                            lease,
+                            CancellationToken.None);
+                    }
+                    catch
+                    {
+                        retainedAmbiguity =
+                            rooms.MarkRegistryManagedV2RotationAmbiguous(
+                                lease,
+                                issued.Invitation!.InvitationId);
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match rotation commit outcome is unresolved.");
+                    }
+
+                    if (current?.InvitationId == issued.Invitation!.InvitationId)
+                    {
+                        if (!rooms.CompleteRegistryManagedV2Rotation(
+                                lease,
+                                current.InvitationId))
+                        {
+                            throw new LobbyInvitationStorageException(
+                                "The Team Match rotation could not be published locally.");
+                        }
+
+                        completed = true;
+                        return new TeamMatchInvitationRotationResult(
+                            TeamMatchInvitationRotationStatus.Success,
+                            issued);
+                    }
+
+                    rooms.RollbackRegistryManagedV2Rotation(lease);
+                    throw new LobbyInvitationStorageException(
+                        "The Team Match invitation rotation commit failed.");
+                }
+
+                if (!rooms.CompleteRegistryManagedV2Rotation(
+                        lease,
+                        issued.Invitation!.InvitationId))
+                {
+                    throw new LobbyInvitationStorageException(
+                        "The Team Match rotation could not be published locally.");
+                }
+
+                completed = true;
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Success,
+                    issued);
+            }
+            finally
+            {
+                if (session is not null)
+                {
+                    try
+                    {
+                        await session.DisposeAsync();
+                    }
+                    catch (LobbyInvitationStorageException)
+                        when (completed)
+                    {
+                    }
+                }
+
+                if (!completed
+                    && !retainedAmbiguity
+                    && lease is not null)
+                {
+                    rooms.RollbackRegistryManagedV2Rotation(lease);
+                }
+            }
+        });
+
+    private async Task<LobbyInvitationRecord?> FindActiveTeamMatchAfterCommitAsync(
+        TeamMatchInvitationRotationLease lease,
+        CancellationToken cancellationToken)
+    {
+        var session = await this.OpenLockedSessionAsync(cancellationToken);
+        LobbyInvitationRecord? current = null;
+        try
+        {
+            current = await this.FindActiveAsync(
+                session.Connection,
+                session.Transaction,
+                LobbyInvitationMode.TeamMatch,
+                lease.MatchId,
+                this.GetCurrentTime(),
+                cancellationToken);
+            return current;
+        }
+        finally
+        {
+            try
+            {
+                await session.DisposeAsync();
+            }
+            catch (LobbyInvitationStorageException)
+                when (current is not null)
+            {
+            }
+        }
+    }
+
+    private static async Task DisposeRotationSessionAsync(
+        LockedSession session)
+    {
+        try
+        {
+            await session.DisposeAsync();
+        }
+        catch (LobbyInvitationStorageException)
+        {
+        }
+    }
 
     public Task<LobbyInvitationRecord?> FindActiveAsync(
         LobbyInvitationMode mode,

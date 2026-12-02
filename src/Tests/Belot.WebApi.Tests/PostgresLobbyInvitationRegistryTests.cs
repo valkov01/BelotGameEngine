@@ -1240,6 +1240,402 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 && seat.Seat == PlayerPosition.East).IsOccupied);
     }
 
+    [PostgresInvitationFact]
+    public async Task TeamRotationReplacesCredentialsAndPreservesRoomState()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 701 },
+                initialFillSequence: 600));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creationRegistry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var admission = new TeamMatchCoordinatedAdmissionService(
+            creationRegistry,
+            rooms);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Success,
+            (await admission.AdmitAsync(
+                "guest",
+                created.Invitation!.Code,
+                isCode: true,
+                1,
+                PlayerPosition.North)).Status);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby!.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    2,
+                    PlayerPosition.East,
+                    "reserved")).Status);
+        var rotationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 702 },
+                initialFillSequence: 610));
+        var rotation = new TeamMatchCoordinatedRotationService(
+            rotationRegistry,
+            rooms);
+
+        var result = await rotation.RotateAsync(
+            created.Lobby.MatchId,
+            "host");
+
+        Assert.Equal(TeamMatchInvitationRotationStatus.Success, result.Status);
+        Assert.NotEqual(created.Invitation.Code, result.Invitation!.Code);
+        Assert.NotEqual(
+            created.Invitation.LinkToken,
+            result.Invitation.LinkToken);
+        Assert.Equal(
+            created.Invitation.Invitation!.AdmissionExpiresAt,
+            result.Invitation.Invitation!.AdmissionExpiresAt);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await rotationRegistry.ResolveByCodeAsync(
+                created.Invitation.Code)).Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.NotFound,
+            (await rotationRegistry.ResolveByLinkTokenAsync(
+                created.Invitation.LinkToken)).Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.Resolved,
+            (await rotationRegistry.ResolveByCodeAsync(
+                result.Invitation.Code)).Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.Resolved,
+            (await rotationRegistry.ResolveByLinkTokenAsync(
+                result.Invitation.LinkToken)).Status);
+        var lobby = rooms.Get(
+            created.Lobby.MatchId,
+            "host").Lobby!;
+        Assert.True(lobby.Seats.Single(
+            seat => seat.Table == 1
+                && seat.Seat == PlayerPosition.North).IsOccupied);
+        Assert.True(lobby.Seats.Single(
+            seat => seat.Table == 2
+                && seat.Seat == PlayerPosition.East).IsReserved);
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamRotationRejectsUnauthorizedExpiredCancelledAndAllocationFailure()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+
+        var unauthorizedRooms = CreateTeamRooms(context);
+        var unauthorizedRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 711, 712 },
+                initialFillSequence: 620));
+        var unauthorized = await new TeamMatchCoordinatedCreationService(
+            unauthorizedRegistry,
+            unauthorizedRooms).CreateAsync(
+                "host",
+                new CreateTeamMatchRequest());
+        var unauthorizedRotation = new TeamMatchCoordinatedRotationService(
+            unauthorizedRegistry,
+            unauthorizedRooms);
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Forbidden,
+            (await unauthorizedRotation.RotateAsync(
+                unauthorized.Lobby!.MatchId,
+                "other")).Status);
+        context.Advance(TeamMatchLobbyService.WaitingLifetime);
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Conflict,
+            (await unauthorizedRotation.RotateAsync(
+                unauthorized.Lobby.MatchId,
+                "host")).Status);
+
+        var allocationRooms = CreateTeamRooms(context);
+        var allocationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 713, 713 },
+                initialFillSequence: 630),
+            maxAllocationAttempts: 1);
+        var allocation = await new TeamMatchCoordinatedCreationService(
+            allocationRegistry,
+            allocationRooms).CreateAsync(
+                "allocation-host",
+                new CreateTeamMatchRequest());
+        var allocationResult =
+            await new TeamMatchCoordinatedRotationService(
+                allocationRegistry,
+                allocationRooms).RotateAsync(
+                    allocation.Lobby!.MatchId,
+                    "allocation-host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.AllocationFailed,
+            allocationResult.Status);
+        Assert.Equal(
+            LobbyInvitationResolveStatus.Resolved,
+            (await allocationRegistry.ResolveByCodeAsync(
+                allocation.Invitation!.Code)).Status);
+        var stillAdmitted = await new TeamMatchCoordinatedAdmissionService(
+            allocationRegistry,
+            allocationRooms).AdmitAsync(
+                "still-admitted",
+                allocation.Invitation.Code,
+                isCode: true,
+                1,
+                PlayerPosition.East);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Success,
+            stillAdmitted.Status);
+
+        var cancelledRooms = CreateTeamRooms(context);
+        var cancelledRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 714 },
+                initialFillSequence: 640));
+        var cancelled = await new TeamMatchCoordinatedCreationService(
+            cancelledRegistry,
+            cancelledRooms).CreateAsync(
+                "cancel-host",
+                new CreateTeamMatchRequest());
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            cancelledRooms.CancelForLifecycle(
+                cancelled.Lobby!.MatchId,
+                "cancel-host").Status);
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Conflict,
+            (await new TeamMatchCoordinatedRotationService(
+                cancelledRegistry,
+                cancelledRooms).RotateAsync(
+                    cancelled.Lobby.MatchId,
+                    "cancel-host")).Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamRotationSerializesConcurrentAdmission()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 721 },
+                initialFillSequence: 650));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creationRegistry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var rotationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 722 },
+                initialFillSequence: 660));
+        var rotation = new TeamMatchCoordinatedRotationService(
+            rotationRegistry,
+            rooms);
+        var admission = new TeamMatchCoordinatedAdmissionService(
+            rotationRegistry,
+            rooms);
+
+        var rotating = rotation.RotateAsync(
+            created.Lobby!.MatchId,
+            "host");
+        var admitting = admission.AdmitAsync(
+            "guest",
+            created.Invitation!.Code,
+            isCode: true,
+            1,
+            PlayerPosition.East);
+        var result = await rotating;
+        var admitted = await admitting;
+
+        Assert.Equal(TeamMatchInvitationRotationStatus.Success, result.Status);
+        if (admitted.Status == TeamMatchInvitationAdmissionStatus.NotFound)
+        {
+            admitted = await admission.AdmitAsync(
+                "guest",
+                result.Invitation!.LinkToken,
+                isCode: false,
+                1,
+                PlayerPosition.East);
+        }
+
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Success,
+            admitted.Status);
+        Assert.Equal(
+            result.Invitation!.Invitation,
+            await rotationRegistry.FindActiveAsync(
+                LobbyInvitationMode.TeamMatch,
+                created.Lobby.MatchId));
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamRotationProtectsExactInvitationAndOwnerGeneration()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 731, 732, 733 },
+                initialFillSequence: 670));
+        var created = await new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        Assert.True(await registry.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby!.MatchId,
+            LobbyInvitationReleaseReason.Revoked));
+        var foreign = await registry.IssueAsync(
+            context.Request(
+                LobbyInvitationMode.TeamMatch,
+                created.Lobby.MatchId,
+                "foreign-generation"));
+
+        var result = await new TeamMatchCoordinatedRotationService(
+            registry,
+            rooms).RotateAsync(
+                created.Lobby.MatchId,
+                "host");
+
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Conflict,
+            result.Status);
+        Assert.Equal(
+            foreign.Invitation,
+            await registry.FindActiveAsync(
+                LobbyInvitationMode.TeamMatch,
+                created.Lobby.MatchId));
+        Assert.Equal(
+            LobbyInvitationResolveStatus.Resolved,
+            (await registry.ResolveByCodeAsync(foreign.Code)).Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamRotationRollbackAmbiguousCommitAndCleanupOutcomesAreSafe()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+
+        var rollbackRooms = CreateTeamRooms(context);
+        var rollbackCreation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 741 },
+                initialFillSequence: 680));
+        var rollbackCreated = await new TeamMatchCoordinatedCreationService(
+            rollbackCreation,
+            rollbackRooms).CreateAsync(
+                "rollback-host",
+                new CreateTeamMatchRequest());
+        var rollbackRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 742 },
+                initialFillSequence: 690),
+            commit: (_, _) => throw new InvalidOperationException(
+                "commit failed before acknowledgement"));
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => new TeamMatchCoordinatedRotationService(
+                rollbackRegistry,
+                rollbackRooms).RotateAsync(
+                    rollbackCreated.Lobby!.MatchId,
+                    "rollback-host"));
+        Assert.Equal(
+            rollbackCreated.Invitation!.Invitation,
+            await rollbackRegistry.FindActiveAsync(
+                LobbyInvitationMode.TeamMatch,
+                rollbackCreated.Lobby.MatchId));
+        Assert.Equal(
+            LobbyInvitationResolveStatus.Resolved,
+            (await rollbackRegistry.ResolveByCodeAsync(
+                rollbackCreated.Invitation.Code)).Status);
+
+        var ambiguousRooms = CreateTeamRooms(context);
+        var ambiguousCreation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 743 },
+                initialFillSequence: 700));
+        var ambiguousCreated = await new TeamMatchCoordinatedCreationService(
+            ambiguousCreation,
+            ambiguousRooms).CreateAsync(
+                "ambiguous-host",
+                new CreateTeamMatchRequest());
+        var ambiguousCleanupAttempts = 0;
+        var ambiguousRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 744 },
+                initialFillSequence: 710),
+            commit: async (transaction, cancellationToken) =>
+            {
+                await transaction.CommitAsync(cancellationToken);
+                throw new InvalidOperationException(
+                    "commit acknowledgement was lost");
+            },
+            afterTransactionDispose: (_, _) =>
+            {
+                if (Interlocked.Increment(ref ambiguousCleanupAttempts) <= 2)
+                {
+                    throw new InvalidOperationException(
+                        "private ambiguous cleanup detail");
+                }
+
+                return Task.CompletedTask;
+            });
+        var ambiguousResult =
+            await new TeamMatchCoordinatedRotationService(
+                ambiguousRegistry,
+                ambiguousRooms).RotateAsync(
+                    ambiguousCreated.Lobby!.MatchId,
+                    "ambiguous-host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            ambiguousResult.Status);
+        Assert.Equal(
+            ambiguousResult.Invitation!.Invitation,
+            await ambiguousRegistry.FindActiveAsync(
+                LobbyInvitationMode.TeamMatch,
+                ambiguousCreated.Lobby.MatchId));
+
+        var cleanupRooms = CreateTeamRooms(context);
+        var cleanupCreation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 745 },
+                initialFillSequence: 720));
+        var cleanupCreated = await new TeamMatchCoordinatedCreationService(
+            cleanupCreation,
+            cleanupRooms).CreateAsync(
+                "cleanup-host",
+                new CreateTeamMatchRequest());
+        var cleanupAttempts = 0;
+        var cleanupRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 746 },
+                initialFillSequence: 730),
+            afterTransactionDispose: (_, _) =>
+            {
+                if (Interlocked.Increment(ref cleanupAttempts) == 1)
+                {
+                    throw new InvalidOperationException(
+                        "private post-commit cleanup detail");
+                }
+
+                return Task.CompletedTask;
+            });
+        var cleanupResult =
+            await new TeamMatchCoordinatedRotationService(
+                cleanupRegistry,
+                cleanupRooms).RotateAsync(
+                    cleanupCreated.Lobby!.MatchId,
+                    "cleanup-host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            cleanupResult.Status);
+        Assert.Equal(
+            cleanupResult.Invitation!.Invitation,
+            await cleanupRegistry.FindActiveAsync(
+                LobbyInvitationMode.TeamMatch,
+                cleanupCreated.Lobby.MatchId));
+        Assert.NotNull(await new TeamMatchCoordinatedAdmissionService(
+                cleanupRegistry,
+                cleanupRooms).PreviewAsync(
+                    "preview-user",
+                    cleanupResult.Invitation.Code,
+                    isCode: true));
+    }
+
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)
     {
         var setRoleSql = authenticated ? "SET ROLE authenticated;" : "SET ROLE anon;";
