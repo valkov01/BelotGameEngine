@@ -204,7 +204,8 @@ public sealed class TeamMatchCoordinatedCreationTests
                 PlayerPosition.East,
                 "reserved"));
         Assert.Equal(TeamMatchLobbyStatus.Success, reserved.Status);
-        Assert.Empty(fixture.Rooms.ListInvitations("reserved").Invitations!);
+        Assert.Single(
+            fixture.Rooms.ListInvitations("reserved").Invitations!);
         var accepted = fixture.Rooms.AcceptReplacement(
             matchId,
             "reserved",

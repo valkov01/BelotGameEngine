@@ -1957,6 +1957,274 @@ public sealed class PostgresLobbyInvitationRegistryTests
             recoveryLease));
     }
 
+    [PostgresInvitationFact]
+    public async Task NamedTeamInvitationIsPrivateExactAndCannotBeReused()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 791 },
+                initialFillSequence: 820));
+        var created = await new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby!.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    2,
+                    PlayerPosition.East,
+                    "invited")).Status);
+        Assert.Empty(rooms.ListInvitations("outsider").Invitations!);
+        var invite = Assert.Single(
+            rooms.ListInvitations("invited").Invitations!);
+        var named = new TeamMatchCoordinatedNamedInvitationService(
+            registry,
+            rooms);
+
+        Assert.Equal(
+            TeamMatchLobbyStatus.Forbidden,
+            (await named.AcceptAsync(
+                created.Lobby.MatchId,
+                "outsider",
+                invite.InvitationId)).Status);
+        var accepted = await named.AcceptAsync(
+            created.Lobby.MatchId,
+            "invited",
+            invite.InvitationId);
+        Assert.Equal(TeamMatchLobbyStatus.Success, accepted.Status);
+        Assert.Equal(
+            new TeamMatchSeatAddress(2, PlayerPosition.East),
+            accepted.Lobby!.YourSeat);
+        Assert.Empty(rooms.ListInvitations("invited").Invitations!);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Conflict,
+            (await named.AcceptAsync(
+                created.Lobby.MatchId,
+                "invited",
+                invite.InvitationId)).Status);
+
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    1,
+                    PlayerPosition.North,
+                    "replaced")).Status);
+        var replaced = Assert.Single(
+            rooms.ListInvitations("replaced").Invitations!);
+        rooms.Reserve(
+            created.Lobby.MatchId,
+            "host",
+            new ReserveTeamMatchSeatRequest(
+                1,
+                PlayerPosition.North,
+                "new-recipient"));
+        Assert.Empty(rooms.ListInvitations("replaced").Invitations!);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Forbidden,
+            (await named.AcceptAsync(
+                created.Lobby.MatchId,
+                "replaced",
+                replaced.InvitationId)).Status);
+
+        rooms.Reserve(
+            created.Lobby.MatchId,
+            "host",
+            new ReserveTeamMatchSeatRequest(
+                1,
+                PlayerPosition.North,
+                null));
+        Assert.Empty(rooms.ListInvitations("new-recipient").Invitations!);
+
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    2,
+                    PlayerPosition.North,
+                    "expired")).Status);
+        var expired = Assert.Single(
+            rooms.ListInvitations("expired").Invitations!);
+        context.Advance(TeamMatchLobbyService.WaitingLifetime);
+        Assert.Empty(rooms.ListInvitations("expired").Invitations!);
+        Assert.Equal(
+            TeamMatchLobbyStatus.NotFound,
+            (await named.AcceptAsync(
+                created.Lobby.MatchId,
+                "expired",
+                expired.InvitationId)).Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task NamedAndOrdinaryTeamAdmissionSerializeAndConsumeInvitation()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 801 },
+                initialFillSequence: 830));
+        var created = await new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby!.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    1,
+                    PlayerPosition.West,
+                    "guest")).Status);
+        var invite = Assert.Single(
+            rooms.ListInvitations("guest").Invitations!);
+        var ordinary = new TeamMatchCoordinatedAdmissionService(
+            registry,
+            rooms).AdmitAsync(
+                "guest",
+                created.Invitation!.Code,
+                isCode: true,
+                1,
+                PlayerPosition.West);
+        var named = new TeamMatchCoordinatedNamedInvitationService(
+            registry,
+            rooms).AcceptAsync(
+                created.Lobby.MatchId,
+                "guest",
+                invite.InvitationId);
+        await Task.WhenAll(ordinary, named);
+
+        Assert.True(
+            ordinary.Result.Status
+                == TeamMatchInvitationAdmissionStatus.Success
+            || named.Result.Status == TeamMatchLobbyStatus.Success);
+        Assert.Empty(rooms.ListInvitations("guest").Invitations!);
+        Assert.Equal(
+            new TeamMatchSeatAddress(1, PlayerPosition.West),
+            rooms.Get(created.Lobby.MatchId, "guest").Lobby!.YourSeat);
+        Assert.Single(rooms.Get(
+                created.Lobby.MatchId,
+                "guest").Lobby!.Seats
+            .Where(seat => seat.IsOccupied && seat.IsYou));
+    }
+
+    [PostgresInvitationFact]
+    public async Task NamedInvitationsSurviveRotationActiveAndUnresolvedStates()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 811, 812 },
+                initialFillSequence: 840));
+        var created = await new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby!.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    2,
+                    PlayerPosition.West,
+                    "active")).Status);
+        var activeInvite = Assert.Single(
+            rooms.ListInvitations("active").Invitations!);
+        var lease = rooms.BeginRegistryManagedV2Rotation(
+            created.Lobby.MatchId,
+            "host").Lease!;
+
+        var activeAcceptance =
+            await new TeamMatchCoordinatedNamedInvitationService(
+                registry,
+                rooms).AcceptAsync(
+                    created.Lobby.MatchId,
+                    "active",
+                    activeInvite.InvitationId);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            activeAcceptance.Status);
+        Assert.True(rooms.RollbackRegistryManagedV2Rotation(lease));
+        Assert.True(rooms.RelinquishRegistryManagedV2RotationExecution(
+            lease));
+
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    2,
+                    PlayerPosition.East,
+                    "unresolved")).Status);
+        var unresolvedInvite = Assert.Single(
+            rooms.ListInvitations("unresolved").Invitations!);
+        var unresolvedLease = rooms.BeginRegistryManagedV2Rotation(
+            created.Lobby.MatchId,
+            "host").Lease!;
+        Assert.True(rooms.PublishRegistryManagedV2RotationCandidate(
+            unresolvedLease,
+            Guid.NewGuid()));
+        Assert.True(rooms.MarkRegistryManagedV2RotationUnresolved(
+            unresolvedLease));
+        Assert.True(rooms.RelinquishRegistryManagedV2RotationExecution(
+            unresolvedLease));
+        var unresolvedAcceptance =
+            await new TeamMatchCoordinatedNamedInvitationService(
+                registry,
+                rooms).AcceptAsync(
+                    created.Lobby.MatchId,
+                    "unresolved",
+                    unresolvedInvite.InvitationId);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            unresolvedAcceptance.Status);
+
+        var recovered = rooms.BeginRegistryManagedV2Rotation(
+            created.Lobby.MatchId,
+            "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            recovered.Status);
+        Assert.True(rooms.RollbackRegistryManagedV2Rotation(
+            recovered.Lease!));
+        Assert.True(rooms.RelinquishRegistryManagedV2RotationExecution(
+            recovered.Lease!));
+
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            rooms.Reserve(
+                created.Lobby.MatchId,
+                "host",
+                new ReserveTeamMatchSeatRequest(
+                    1,
+                    PlayerPosition.East,
+                    "preserved")).Status);
+        var preserved = Assert.Single(
+            rooms.ListInvitations("preserved").Invitations!);
+        var rotated = await new TeamMatchCoordinatedRotationService(
+            registry,
+            rooms).RotateAsync(
+                created.Lobby.MatchId,
+                "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            rotated.Status);
+        Assert.Contains(
+            preserved.InvitationId,
+            rooms.ListInvitations("preserved").Invitations!
+                .Select(invite => invite.InvitationId));
+    }
+
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)
     {
         var setRoleSql = authenticated ? "SET ROLE authenticated;" : "SET ROLE anon;";

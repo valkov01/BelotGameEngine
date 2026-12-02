@@ -242,6 +242,10 @@ builder.Services.AddSingleton<TeamMatchLobbyService>();
 builder.Services.AddSingleton<TeamMatchCoordinatedCreationService>();
 builder.Services.AddSingleton<TeamMatchCoordinatedAdmissionService>();
 builder.Services.AddSingleton<TeamMatchCoordinatedRotationService>();
+builder.Services.AddSingleton(services =>
+    new TeamMatchCoordinatedNamedInvitationService(
+        services.GetRequiredService<TeamMatchLobbyService>(),
+        services));
 builder.Services.AddHostedService<TeamMatchBotAutomationService>();
 
 var app = builder.Build();

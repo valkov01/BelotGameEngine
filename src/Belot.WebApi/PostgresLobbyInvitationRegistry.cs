@@ -1551,6 +1551,69 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             }
         });
 
+    internal Task<TeamMatchHostResult> AcceptNamedTeamMatchInvitationAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string userId,
+        string invitationId,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(rooms);
+            LobbyInvitationRules.EnsureValidTarget(
+                LobbyInvitationMode.TeamMatch,
+                matchId);
+            MultiplayerPrestartRules.ValidateUserId(userId);
+            var session = await this.OpenLockedSessionAsync(
+                cancellationToken);
+            TeamMatchHostResult? accepted = null;
+            Exception? operationFailure = null;
+            try
+            {
+                var active = await this.FindActiveAsync(
+                    session.Connection,
+                    session.Transaction,
+                    LobbyInvitationMode.TeamMatch,
+                    matchId,
+                    this.GetCurrentTime(),
+                    cancellationToken);
+                if (active is null
+                    || !active.IsAdmissionOpen(this.GetCurrentTime()))
+                {
+                    accepted = new TeamMatchHostResult(
+                        TeamMatchLobbyStatus.NotFound);
+                    return accepted;
+                }
+
+                accepted = rooms.AcceptRegistryManagedPrestartInvitation(
+                    active,
+                    userId,
+                    invitationId);
+                return accepted;
+            }
+            catch (Exception failure)
+            {
+                operationFailure = failure;
+                throw;
+            }
+            finally
+            {
+                try
+                {
+                    await session.DisposeAsync();
+                }
+                catch (LobbyInvitationStorageException)
+                    when (accepted?.Status == TeamMatchLobbyStatus.Success
+                        && operationFailure is null)
+                {
+                }
+                catch (LobbyInvitationStorageException)
+                    when (operationFailure is not null)
+                {
+                }
+            }
+        });
+
     private async Task<LobbyInvitationRecord?> FindActiveTeamMatchAfterCommitAsync(
         TeamMatchInvitationRotationLease lease,
         CancellationToken cancellationToken)

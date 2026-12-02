@@ -474,6 +474,46 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<TeamMatchHostResult> AcceptNamedTeamMatchInvitationAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string userId,
+        string invitationId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        LobbyInvitationRules.EnsureValidTarget(
+            LobbyInvitationMode.TeamMatch,
+            matchId);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            var now = this.GetCurrentTime();
+            var target = new TargetKey(
+                    LobbyInvitationMode.TeamMatch,
+                    matchId);
+            if (!this.activeByTarget.TryGetValue(
+                        target,
+                        out var activeId)
+                    || !this.invitations.TryGetValue(
+                        activeId,
+                        out var active)
+                    || !active.Record.IsAdmissionOpen(now))
+            {
+                    return Task.FromResult(
+                        new TeamMatchHostResult(
+                            TeamMatchLobbyStatus.NotFound));
+            }
+
+            return Task.FromResult(
+                    rooms.AcceptRegistryManagedPrestartInvitation(
+                        active.Record,
+                        userId,
+                        invitationId));
+        }
+    }
+
     public Task<LobbyInvitationRecord?> FindActiveAsync(
         LobbyInvitationMode mode,
         string targetId,

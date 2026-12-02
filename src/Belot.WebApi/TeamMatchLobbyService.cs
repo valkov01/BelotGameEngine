@@ -490,6 +490,7 @@ internal sealed partial class TeamMatchLobbyService
 
             target.UserId = userId;
             target.ReservedUserId = null;
+            ConsumeNamedPrestartInvitation(room, userId);
             return new TeamMatchInvitationAdmissionResult(
                 TeamMatchInvitationAdmissionStatus.Success,
                 BuildSeatPreview(room, userId));
@@ -1070,9 +1071,9 @@ internal sealed partial class TeamMatchLobbyService
                 return Conflict("That account already occupies or is reserved for another seat.");
             }
 
-            target.ReservedUserId = request.ReservedUserId;
             match.PreStartInvitations.Remove((request.Table, request.Seat));
-            if (request.ReservedUserId != null && !match.RegistryManaged)
+            target.ReservedUserId = request.ReservedUserId;
+            if (request.ReservedUserId != null)
             {
                 match.PreStartInvitations.Add(
                     (request.Table, request.Seat),
@@ -1453,6 +1454,24 @@ internal sealed partial class TeamMatchLobbyService
 
     private static SeatState? FindSeat(RoomState room, int table, PlayerPosition compass) =>
         room.Seats.FirstOrDefault(seat => seat.Table == table && seat.Position == compass);
+
+    private static void ConsumeNamedPrestartInvitation(
+        RoomState room,
+        string userId)
+    {
+        var invitations = room.PreStartInvitations
+            .Where(pair =>
+                string.Equals(
+                    pair.Value.UserId,
+                    userId,
+                    StringComparison.Ordinal))
+            .Select(pair => pair.Key)
+            .ToArray();
+        foreach (var invitation in invitations)
+        {
+            room.PreStartInvitations.Remove(invitation);
+        }
+    }
 
     private static TeamMatchLobbyDto View(RoomState room, string viewerId)
     {

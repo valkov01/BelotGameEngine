@@ -338,9 +338,9 @@ internal sealed partial class TeamMatchLobbyService
                 .SelectMany(room =>
                 {
                     this.ExpireWaiting(room);
-                    var prestart = !room.RegistryManaged
-                        && (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy
+                    var prestart = (room.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy
                             || room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting)
+                        && room.Game is null
                         ? room.PreStartInvitations.Values
                         : Enumerable.Empty<TeamMatchReplacementInvitationInternal>();
                     return prestart
@@ -439,6 +439,87 @@ internal sealed partial class TeamMatchLobbyService
             this.ScheduleAssignedBots(room, match.Value.Table);
             return new TeamMatchHostResult(
                 TeamMatchLobbyStatus.Success, Lobby: View(room, userId));
+        }
+    }
+
+    internal TeamMatchHostResult AcceptRegistryManagedPrestartInvitation(
+        LobbyInvitationRecord invitation,
+        string userId,
+        string invitationId)
+    {
+        ArgumentNullException.ThrowIfNull(invitation);
+        MultiplayerPrestartRules.ValidateUserId(userId);
+        lock (this.gate)
+        {
+            var room = this.Find(invitation.TargetId);
+            if (room is null
+                || !this.ValidateRegistryManagedAdmission(
+                    room,
+                    invitation,
+                    null,
+                    room.InvitationRotationCandidateId))
+            {
+                return new TeamMatchHostResult(
+                    TeamMatchLobbyStatus.NotFound);
+            }
+
+            if (string.IsNullOrWhiteSpace(invitationId))
+            {
+                return new TeamMatchHostResult(
+                    TeamMatchLobbyStatus.Forbidden);
+            }
+
+            if (IsMember(room, userId))
+            {
+                return ConflictHost(
+                    "This account already occupies a Team Match seat.");
+            }
+
+            var pending = room.PreStartInvitations.FirstOrDefault(pair =>
+                string.Equals(
+                    pair.Value.Id,
+                    invitationId,
+                    StringComparison.Ordinal)
+                && string.Equals(
+                    pair.Value.UserId,
+                    userId,
+                    StringComparison.Ordinal));
+            if (pending.Value is null)
+            {
+                return new TeamMatchHostResult(
+                    TeamMatchLobbyStatus.Forbidden);
+            }
+
+            var seat = FindSeat(
+                room,
+                pending.Value.Table,
+                pending.Value.Seat)!;
+            if (seat.UserId is not null
+                || seat.BotProfileId is not null
+                || !string.Equals(
+                    seat.ReservedUserId,
+                    userId,
+                    StringComparison.Ordinal))
+            {
+                room.PreStartInvitations.Remove(pending.Key);
+                return ConflictHost(
+                    "The reserved seat is no longer available.");
+            }
+
+            seat.UserId = userId;
+            seat.ReservedUserId = null;
+            room.PreStartInvitations.Remove(pending.Key);
+            return new TeamMatchHostResult(
+                TeamMatchLobbyStatus.Success,
+                Lobby: View(room, userId));
+        }
+    }
+
+    internal bool IsRegistryManaged(string matchId)
+    {
+        lock (this.gate)
+        {
+            return this.Find(matchId)?.RegistryManaged == true;
         }
     }
 
