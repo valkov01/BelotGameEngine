@@ -16,6 +16,7 @@ internal static class LobbyInvitationServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configuration);
 
+        services.AddLogging();
         services.TryAddSingleton(TimeProvider.System);
         services.AddSingleton<IValidateOptions<LobbyInvitationOptions>, LobbyInvitationOptionsValidator>();
         services.AddOptions<LobbyInvitationOptions>()
