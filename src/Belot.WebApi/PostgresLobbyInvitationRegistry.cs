@@ -6,6 +6,8 @@ using System.Security.Cryptography;
 
 using Belot.Engine.Players;
 
+using Microsoft.Extensions.Logging;
+
 using Npgsql;
 using NpgsqlTypes;
 
@@ -21,6 +23,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     private readonly ILobbyInvitationRandom random;
     private readonly Func<NpgsqlTransaction, CancellationToken, Task>? commit;
     private readonly Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate;
+    private readonly Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose;
+    private readonly ILogger<PostgresLobbyInvitationRegistry>? logger;
     private readonly object compensationGate = new();
     private readonly Dictionary<Guid, TeamMatchCompensationEntry> pendingCompensations = new();
 
@@ -30,7 +34,9 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         Func<DateTimeOffset> utcNow,
         ILobbyInvitationRandom random,
         Func<NpgsqlTransaction, CancellationToken, Task>? commit = null,
-        Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null)
+        Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null,
+        Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose = null,
+        ILogger<PostgresLobbyInvitationRegistry>? logger = null)
     {
         this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
@@ -38,6 +44,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         this.random = random ?? throw new ArgumentNullException(nameof(random));
         this.commit = commit;
         this.beforeCompensate = beforeCompensate;
+        this.afterTransactionDispose = afterTransactionDispose;
+        this.logger = logger;
     }
 
     public Task<LobbyInvitationIssueResult> IssueAsync(
@@ -1167,27 +1175,61 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     Error: "Choose a valid table and compass seat.");
             }
 
-            await using var session = await this.OpenLockedSessionAsync(cancellationToken);
-            var resolution = await this.ResolveInTransactionAsync(
-                session.Connection,
-                session.Transaction,
-                credential,
-                isCode,
-                cancellationToken);
-            if (resolution.Status != LobbyInvitationResolveStatus.Resolved
-                || resolution.Invitation?.Mode != LobbyInvitationMode.TeamMatch)
+            var session = await this.OpenLockedSessionAsync(cancellationToken);
+            TeamMatchInvitationAdmissionResult? admission = null;
+            Exception? operationFailure = null;
+            try
             {
-                return new TeamMatchInvitationAdmissionResult(
-                    TeamMatchInvitationAdmissionStatus.NotFound);
-            }
+                var resolution = await this.ResolveInTransactionAsync(
+                    session.Connection,
+                    session.Transaction,
+                    credential,
+                    isCode,
+                    cancellationToken);
+                if (resolution.Status != LobbyInvitationResolveStatus.Resolved
+                    || resolution.Invitation?.Mode != LobbyInvitationMode.TeamMatch)
+                {
+                    admission = new TeamMatchInvitationAdmissionResult(
+                        TeamMatchInvitationAdmissionStatus.NotFound);
+                    return admission;
+                }
 
-            // Disposal ends the transaction and releases the advisory lock. No
-            // registry row is mutated by preview or ordinary admission.
-            return rooms.AdmitRegistryManagedV2(
-                resolution.Invitation,
-                userId,
-                table,
-                seat);
+                // No registry row is mutated. The local Team Match monitor is
+                // the commit point for ordinary admission.
+                admission = rooms.AdmitRegistryManagedV2(
+                    resolution.Invitation,
+                    userId,
+                    table,
+                    seat);
+                return admission;
+            }
+            catch (Exception failure)
+            {
+                operationFailure = failure;
+                throw;
+            }
+            finally
+            {
+                try
+                {
+                    await session.DisposeAsync();
+                }
+                catch (LobbyInvitationStorageException)
+                    when (operationFailure is null
+                        && admission?.Status
+                            == TeamMatchInvitationAdmissionStatus.Success)
+                {
+                    // The seat assignment is already committed and cannot be
+                    // repeated or undone. Cleanup has disposed both resources
+                    // and emitted only a sanitized diagnostic.
+                }
+                catch (LobbyInvitationStorageException)
+                    when (operationFailure is not null)
+                {
+                    // Preserve the original failure that occurred before a
+                    // local admission decision.
+                }
+            }
         });
 
     public Task<LobbyInvitationRecord?> FindActiveAsync(
@@ -1374,16 +1416,36 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 transaction);
             lockCommand.Parameters.AddWithValue("lock_key", NpgsqlDbType.Bigint, AdvisoryLockKey);
             await lockCommand.ExecuteNonQueryAsync(cancellationToken);
-            return new LockedSession(connection, transaction);
+            return new LockedSession(
+                connection,
+                transaction,
+                this.afterTransactionDispose,
+                this.logger);
         }
         catch
         {
             if (transaction is not null)
             {
-                await transaction.DisposeAsync();
+                try
+                {
+                    await transaction.DisposeAsync();
+                }
+                catch
+                {
+                    // Still attempt connection cleanup below. The original
+                    // acquisition failure remains the operation diagnostic.
+                }
             }
 
-            await connection.DisposeAsync();
+            try
+            {
+                await connection.DisposeAsync();
+            }
+            catch
+            {
+                // Preserve the original acquisition failure.
+            }
+
             throw;
         }
     }
@@ -1767,7 +1829,11 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
     private sealed record CodeRow(LobbyInvitationRecord Record, byte[] CodeVerifier);
 
-    private sealed class LockedSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IAsyncDisposable
+    private sealed class LockedSession(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose,
+        ILogger<PostgresLobbyInvitationRegistry>? logger) : IAsyncDisposable
     {
         public NpgsqlConnection Connection { get; } = connection;
 
@@ -1775,35 +1841,47 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
 
         public async ValueTask DisposeAsync()
         {
-            Exception? transactionFailure = null;
+            var failed = false;
             try
             {
                 await this.Transaction.DisposeAsync();
             }
-            catch (Exception failure)
+            catch
             {
-                transactionFailure = failure;
+                failed = true;
+            }
+
+            if (afterTransactionDispose is not null)
+            {
+                try
+                {
+                    await afterTransactionDispose(
+                        this.Transaction,
+                        CancellationToken.None);
+                }
+                catch
+                {
+                    failed = true;
+                }
             }
 
             try
             {
                 await this.Connection.DisposeAsync();
             }
-            catch (Exception connectionFailure)
+            catch
             {
-                if (transactionFailure is not null)
-                {
-                    throw new AggregateException(
-                        transactionFailure,
-                        connectionFailure);
-                }
-
-                throw;
+                failed = true;
             }
 
-            if (transactionFailure is not null)
+            if (failed)
             {
-                ExceptionDispatchInfo.Capture(transactionFailure).Throw();
+                var failure = new LobbyInvitationStorageException(
+                    "The invitation storage cleanup failed.");
+                logger?.LogWarning(
+                    failure,
+                    "Invitation storage cleanup failed after resource disposal.");
+                throw failure;
             }
         }
     }

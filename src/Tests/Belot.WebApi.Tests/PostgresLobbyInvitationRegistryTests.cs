@@ -1130,6 +1130,116 @@ public sealed class PostgresLobbyInvitationRegistryTests
             rooms.Get(created.Lobby!.MatchId, "guest").Status);
     }
 
+    [PostgresInvitationFact]
+    public async Task TeamAdmissionSurvivesPostClaimCleanupFailure()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 601 },
+                initialFillSequence: 400));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creationRegistry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var cleanupAttempts = 0;
+        var admissionRegistry = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            afterTransactionDispose: (_, _) =>
+            {
+                if (Interlocked.Increment(ref cleanupAttempts) == 1)
+                {
+                    throw new InvalidOperationException(
+                        "private cleanup diagnostic");
+                }
+
+                return Task.CompletedTask;
+            });
+        var admission = new TeamMatchCoordinatedAdmissionService(
+            admissionRegistry,
+            rooms);
+
+        var admitted = await admission.AdmitAsync(
+            "guest",
+            created.Invitation!.Code,
+            isCode: true,
+            2,
+            PlayerPosition.North);
+
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Success,
+            admitted.Status);
+        Assert.Equal(
+            new TeamMatchSeatAddress(2, PlayerPosition.North),
+            admitted.Preview!.YourSeat);
+        Assert.Equal(
+            new TeamMatchSeatAddress(2, PlayerPosition.North),
+            rooms.Get(
+                created.Lobby!.MatchId,
+                "guest").Lobby!.YourSeat);
+        var repeated = await admission.AdmitAsync(
+            "guest",
+            created.Invitation.LinkToken,
+            isCode: false,
+            1,
+            PlayerPosition.West);
+        Assert.Equal(
+            TeamMatchInvitationAdmissionStatus.Success,
+            repeated.Status);
+        Assert.Equal(
+            new TeamMatchSeatAddress(2, PlayerPosition.North),
+            repeated.Preview!.YourSeat);
+        Assert.NotNull(await admissionRegistry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId));
+        Assert.Equal(3, cleanupAttempts);
+    }
+
+    [PostgresInvitationFact]
+    public async Task TeamAdmissionCleanupFailureBeforeClaimLeavesSeatUnoccupied()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 602 },
+                initialFillSequence: 500));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creationRegistry,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var cleanupRegistry = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            afterTransactionDispose: (_, _) => throw new InvalidOperationException(
+                "private cleanup diagnostic"));
+        var admission = new TeamMatchCoordinatedAdmissionService(
+            cleanupRegistry,
+            rooms);
+
+        var failure = await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => admission.AdmitAsync(
+                "guest",
+                "invalid",
+                isCode: true,
+                1,
+                PlayerPosition.East));
+
+        Assert.Equal(
+            "The invitation storage cleanup failed.",
+            failure.Message);
+        Assert.Null(failure.InnerException);
+        Assert.DoesNotContain(
+            "private cleanup diagnostic",
+            failure.ToString(),
+            StringComparison.Ordinal);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Forbidden,
+            rooms.Get(created.Lobby!.MatchId, "guest").Status);
+        var host = rooms.Get(created.Lobby.MatchId, "host").Lobby!;
+        Assert.False(host.Seats.Single(
+            seat => seat.Table == 1
+                && seat.Seat == PlayerPosition.East).IsOccupied);
+    }
+
     private static async Task AssertRoleCannotReadAsync(NpgsqlConnection connection, bool authenticated)
     {
         var setRoleSql = authenticated ? "SET ROLE authenticated;" : "SET ROLE anon;";
@@ -1277,7 +1387,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
             LobbyInvitationSettings? settings = null,
             int? maxAllocationAttempts = null,
             Func<NpgsqlTransaction, CancellationToken, Task>? commit = null,
-            Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null)
+            Func<TeamMatchCompensationIdentity, CancellationToken, Task>? beforeCompensate = null,
+            Func<NpgsqlTransaction, CancellationToken, Task>? afterTransactionDispose = null)
         {
             if (settings is null && maxAllocationAttempts is not null)
             {
@@ -1298,7 +1409,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 () => this.Now,
                 random,
                 commit,
-                beforeCompensate);
+                beforeCompensate,
+                afterTransactionDispose);
         }
 
         public LobbyInvitationRequest Request(

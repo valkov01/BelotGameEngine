@@ -42,7 +42,8 @@ internal static class LobbyInvitationServiceCollectionExtensions
                     provider.GetRequiredService<NpgsqlDataSource>(),
                     settings,
                     utcNow,
-                    random);
+                    random,
+                    logger: provider.GetRequiredService<ILogger<PostgresLobbyInvitationRegistry>>());
         });
 
         return services;
