@@ -169,14 +169,14 @@ public sealed class TeamMatchPreStartInvitationTests : IDisposable
                 seat = PlayerPosition.West,
                 reservedUserId = "other",
             });
-        Assert.Equal(HttpStatusCode.Conflict, reserve.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, reserve.StatusCode);
 
         using var accept = await Send(
             configuredClient,
             HttpMethod.Post,
             url + "/invitations/" + internalInvite.InvitationId + "/accept",
             invited);
-        Assert.Equal(HttpStatusCode.Conflict, accept.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, accept.StatusCode);
         using var inviteReplacement = await Send(
             configuredClient,
             HttpMethod.Post,
@@ -189,7 +189,7 @@ public sealed class TeamMatchPreStartInvitationTests : IDisposable
                 userId = "other",
             });
         Assert.Equal(
-            HttpStatusCode.Conflict,
+            HttpStatusCode.NotFound,
             inviteReplacement.StatusCode);
         using var kick = await Send(
             configuredClient,
@@ -201,7 +201,7 @@ public sealed class TeamMatchPreStartInvitationTests : IDisposable
                 table = 1,
                 seat = PlayerPosition.South,
             });
-        Assert.Equal(HttpStatusCode.Conflict, kick.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, kick.StatusCode);
         using var assignBot = await Send(
             configuredClient,
             HttpMethod.Post,
@@ -213,7 +213,7 @@ public sealed class TeamMatchPreStartInvitationTests : IDisposable
                 seat = PlayerPosition.West,
                 botProfileId = "random",
             });
-        Assert.Equal(HttpStatusCode.Conflict, assignBot.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, assignBot.StatusCode);
         Assert.Equal(
             TeamMatchLobbyStatus.Forbidden,
             rooms.Get(created.Lobby.MatchId, invited).Status);
