@@ -162,6 +162,13 @@ internal sealed record TeamMatchStartRecoveryState(
     TeamMatchLobbyLifecycleState LifecycleState,
     TeamMatchCoreCoordinator? PendingGame);
 
+internal sealed record TeamMatchRotationRecoveryState(
+    Guid? AttemptId,
+    Guid? ExecutionId,
+    Guid? CandidateInvitationId,
+    Guid? InvitationId,
+    TeamMatchInvitationRotationAttemptState AttemptState);
+
 internal sealed record TeamMatchMaintenanceStart(
     TeamMatchStartLease Lease);
 
@@ -781,7 +788,6 @@ internal sealed partial class TeamMatchLobbyService
             if (room is null
                 || room.InvitationRotationAttemptId != lease.AttemptId
                 || room.InvitationRotationExecutionId != lease.ExecutionId
-                || room.InvitationRotationCandidateId is null
                 || room.InvitationRotationAttemptState
                     is not TeamMatchInvitationRotationAttemptState.Active
                     and not TeamMatchInvitationRotationAttemptState.RecoveryInProgress
@@ -795,6 +801,28 @@ internal sealed partial class TeamMatchLobbyService
 
             room.InvitationRotationAttemptState =
                 TeamMatchInvitationRotationAttemptState.Unresolved;
+            return true;
+        }
+    }
+
+    internal bool RelinquishStartExecution(TeamMatchStartLease lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (this.gate)
+        {
+            var room = this.Find(lease.MatchId);
+            if (room is null
+                || room.StartAttemptId != lease.AttemptId
+                || room.StartExecutionId != lease.ExecutionId
+                || !string.Equals(
+                    room.HostId,
+                    lease.HostUserId,
+                    StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            room.StartExecutionId = null;
             return true;
         }
     }
@@ -1469,6 +1497,23 @@ internal sealed partial class TeamMatchLobbyService
         {
             return this.Find(matchId)?
                 .InvitationRotationAttemptState;
+        }
+    }
+
+    internal TeamMatchRotationRecoveryState?
+        GetRotationRecoveryStateForAudit(string matchId)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            return room is null
+                ? null
+                : new TeamMatchRotationRecoveryState(
+                    room.InvitationRotationAttemptId,
+                    room.InvitationRotationExecutionId,
+                    room.InvitationRotationCandidateId,
+                    room.InvitationId,
+                    room.InvitationRotationAttemptState);
         }
     }
 

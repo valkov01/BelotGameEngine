@@ -224,6 +224,14 @@ internal sealed class TeamMatchMaintenanceService(
                 this.afterStart = id;
             }
         }
+
+        if (ids.Count < batchSize
+            || rooms.UnresolvedStartBatch(
+                this.afterStart,
+                1).Count == 0)
+        {
+            this.afterStart = null;
+        }
     }
 
     private async Task RunRotationRecoveryAsync(
@@ -259,6 +267,14 @@ internal sealed class TeamMatchMaintenanceService(
             {
                 this.afterRotation = id;
             }
+        }
+
+        if (ids.Count < batchSize
+            || rooms.UnresolvedRotationBatch(
+                this.afterRotation,
+                1).Count == 0)
+        {
+            this.afterRotation = null;
         }
     }
 

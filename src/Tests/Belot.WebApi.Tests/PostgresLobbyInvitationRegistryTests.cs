@@ -3360,6 +3360,7 @@ public sealed class PostgresLobbyInvitationRegistryTests
             startCreation,
             rooms,
             "start-host");
+        var startMatchId = startCreated.Lobby!.MatchId;
         var startFailure = context.CreateRegistry(
             new DeterministicRandom(Array.Empty<int>()),
             commit: async (transaction, cancellationToken) =>
@@ -3375,7 +3376,7 @@ public sealed class PostgresLobbyInvitationRegistryTests
             () => new TeamMatchCoordinatedStartService(
                 startFailure,
                 rooms).StartAsync(
-                    startCreated.Lobby!.MatchId,
+                    startMatchId,
                     "start-host"));
 
         var rotationCreation = context.CreateRegistry(
@@ -3388,6 +3389,7 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 rooms).CreateAsync(
                     "rotation-host",
                     new CreateTeamMatchRequest());
+        var rotationMatchId = rotationCreated.Lobby!.MatchId;
         var rotationFailure = context.CreateRegistry(
             new DeterministicRandom(
                 new[] { 963 },
@@ -3405,11 +3407,29 @@ public sealed class PostgresLobbyInvitationRegistryTests
             () => new TeamMatchCoordinatedRotationService(
                 rotationFailure,
                 rooms).RotateAsync(
-                    rotationCreated.Lobby!.MatchId,
+                    rotationMatchId,
                     "rotation-host"));
 
+        var startReads = 0;
+        var rotationReads = 0;
         var recovery = context.CreateRegistry(
-            new DeterministicRandom(Array.Empty<int>()));
+            new DeterministicRandom(Array.Empty<int>()),
+            afterTransactionDispose: (_, _) =>
+                Task.FromException(
+                    new IOException(
+                        "recovery cleanup unavailable")),
+            beforeTeamMatchStartReconcile: (_, _) =>
+                Interlocked.Increment(ref startReads) == 1
+                    ? Task.FromException(
+                        new NpgsqlException(
+                            "start recovery read unavailable"))
+                    : Task.CompletedTask,
+            beforeTeamMatchRotationReconcile: (_, _) =>
+                Interlocked.Increment(ref rotationReads) == 1
+                    ? Task.FromException(
+                        new NpgsqlException(
+                            "rotation recovery read unavailable"))
+                    : Task.CompletedTask);
         var maintenance = new TeamMatchMaintenanceService(
             Options.Create(
                 new TeamMatchMaintenanceOptions
@@ -3428,15 +3448,129 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 .NullLogger<TeamMatchMaintenanceService>.Instance);
         await maintenance.RunOnceAsync(CancellationToken.None);
 
+        var pendingStart =
+            rooms.GetStartRecoveryStateForAudit(
+                startMatchId);
+        Assert.NotNull(pendingStart);
+        Assert.NotNull(pendingStart.AttemptId);
+        Assert.Null(pendingStart.ExecutionId);
+        Assert.True(pendingStart.Unresolved);
+        Assert.NotNull(pendingStart.PendingGame);
+        var pendingRotation =
+            rooms.GetRotationRecoveryStateForAudit(
+                rotationMatchId);
+        Assert.NotNull(pendingRotation);
+        Assert.NotNull(pendingRotation.AttemptId);
+        Assert.Null(pendingRotation.ExecutionId);
+        Assert.NotNull(pendingRotation.CandidateInvitationId);
+        Assert.Equal(
+            TeamMatchInvitationRotationAttemptState.Unresolved,
+            pendingRotation.AttemptState);
+
+        await maintenance.RunOnceAsync(CancellationToken.None);
+
+        var recoveredStart =
+            rooms.GetStartRecoveryStateForAudit(
+                startMatchId);
+        Assert.NotNull(recoveredStart);
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Started,
+            recoveredStart.LifecycleState);
+        Assert.Null(recoveredStart.AttemptId);
+        Assert.Null(recoveredStart.ExecutionId);
+        Assert.False(recoveredStart.Unresolved);
+        Assert.Null(recoveredStart.PendingGame);
         Assert.NotNull(rooms.GetCoordinatorForAudit(
-            startCreated.Lobby.MatchId));
-        Assert.NotNull(await recovery.FindActiveAsync(
+            startMatchId));
+        var observer = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()));
+        Assert.NotNull(await observer.FindActiveAsync(
             LobbyInvitationMode.TeamMatch,
-            rotationCreated.Lobby.MatchId));
+            rotationMatchId));
         Assert.Equal(
             TeamMatchInvitationRotationAttemptState.None,
             rooms.GetRotationStateForAudit(
-                rotationCreated.Lobby.MatchId));
+                rotationMatchId));
+        var recoveredRotation =
+            rooms.GetRotationRecoveryStateForAudit(
+                rotationMatchId);
+        Assert.NotNull(recoveredRotation);
+        Assert.Null(recoveredRotation.AttemptId);
+        Assert.Null(recoveredRotation.ExecutionId);
+        Assert.Null(recoveredRotation.CandidateInvitationId);
+        Assert.Equal(2, startReads);
+        Assert.Equal(2, rotationReads);
+    }
+
+    [PostgresInvitationFact]
+    public async Task MaintenanceCancellationReleasesClaimedStartRecovery()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 964 },
+                initialFillSequence: 1150));
+        var created = await CreateReadyRegistryManagedTeamAsync(
+            creation,
+            rooms,
+            "cancel-host");
+        var matchId = created.Lobby!.MatchId;
+        var unresolved = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            commit: async (transaction, cancellationToken) =>
+            {
+                await transaction.CommitAsync(cancellationToken);
+                throw new InvalidOperationException(
+                    "acknowledgement lost");
+            },
+            beforeTeamMatchStartReconcile: (_, _) =>
+                throw new InvalidOperationException(
+                    "reconciliation unavailable"));
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => new TeamMatchCoordinatedStartService(
+                unresolved,
+                rooms).StartAsync(
+                    matchId,
+                    "cancel-host"));
+
+        using var cancellation =
+            new CancellationTokenSource();
+        var recovery = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            beforeTeamMatchStartReconcile: (_, _) =>
+            {
+                cancellation.Cancel();
+                return Task.CompletedTask;
+            });
+        var maintenance = new TeamMatchMaintenanceService(
+            Options.Create(
+                new TeamMatchMaintenanceOptions
+                {
+                    Enabled = true,
+                    BatchSize = 4,
+                    Interval = TimeSpan.FromMinutes(1),
+                }),
+            new DatabaseClock(context),
+            rooms,
+            () => new TeamMatchCoordinatedLifecycleService(
+                recovery,
+                rooms),
+            () => recovery,
+            Microsoft.Extensions.Logging.Abstractions
+                .NullLogger<TeamMatchMaintenanceService>.Instance);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => maintenance.RunOnceAsync(cancellation.Token));
+
+        var state =
+            rooms.GetStartRecoveryStateForAudit(
+                matchId);
+        Assert.NotNull(state);
+        Assert.NotNull(state.AttemptId);
+        Assert.Null(state.ExecutionId);
+        Assert.True(state.Unresolved);
+        Assert.NotNull(state.PendingGame);
     }
 
     [PostgresInvitationFact]
@@ -3453,6 +3587,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 throw new InvalidOperationException(
                     "publication failed");
             });
+        var attempts = new Dictionary<string, int>(
+            StringComparer.Ordinal);
         var registry = context.CreateRegistry(
             new DeterministicRandom(
                 new[] { 971, 972 },
@@ -3460,16 +3596,18 @@ public sealed class PostgresLobbyInvitationRegistryTests
             beforeCompensate: (identity, _) =>
             {
                 permanentlyFailing ??= publishedTargets.Peek();
+                attempts[identity.TargetId] =
+                    attempts.GetValueOrDefault(identity.TargetId) + 1;
                 return identity.TargetId == permanentlyFailing
                     ? Task.FromException(
-                        new InvalidOperationException(
+                        new IOException(
                             "persistent failure"))
                     : Task.CompletedTask;
             });
         var service = new TeamMatchCoordinatedCreationService(
             registry,
             rooms);
-        await Assert.ThrowsAsync<InvalidOperationException>(
+        await Assert.ThrowsAsync<IOException>(
             () => service.CreateAsync(
                 "first",
                 new CreateTeamMatchRequest()));
@@ -3484,7 +3622,7 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 new TeamMatchMaintenanceOptions
                 {
                     Enabled = true,
-                    BatchSize = 2,
+                    BatchSize = 1,
                     Interval = TimeSpan.FromMinutes(1),
                 }),
             new DatabaseClock(context),
@@ -3496,10 +3634,14 @@ public sealed class PostgresLobbyInvitationRegistryTests
             Microsoft.Extensions.Logging.Abstractions
                 .NullLogger<TeamMatchMaintenanceService>.Instance);
         await maintenance.RunOnceAsync(CancellationToken.None);
+        await maintenance.RunOnceAsync(CancellationToken.None);
+        await maintenance.RunOnceAsync(CancellationToken.None);
 
         Assert.Equal(
             1,
             registry.PendingTeamMatchCompensationCountForAudit());
+        Assert.Equal(2, attempts.Count);
+        Assert.All(attempts.Values, count => Assert.True(count > 0));
         Assert.NotNull(await registry.FindActiveAsync(
             LobbyInvitationMode.TeamMatch,
             firstTarget));

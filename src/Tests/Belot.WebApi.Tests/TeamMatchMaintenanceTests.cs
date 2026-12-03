@@ -146,17 +146,172 @@ public sealed class TeamMatchMaintenanceTests
             rotated.Invitation!.InvitationId));
         Assert.True(fixture.Rooms.MarkRegistryManagedV2RotationUnresolved(
             rotation));
+        Assert.True(
+            fixture.Rooms
+                .RelinquishRegistryManagedV2RotationExecution(rotation));
 
         var service = fixture.CreateService();
         await service.RunOnceAsync(CancellationToken.None);
 
+        var startState = fixture.Rooms.GetStartRecoveryStateForAudit(
+            startCreated.Lobby.MatchId);
+        Assert.NotNull(startState);
+        Assert.Equal(TeamMatchLobbyLifecycleState.Started, startState.LifecycleState);
+        Assert.Null(startState.AttemptId);
+        Assert.Null(startState.ExecutionId);
+        Assert.False(startState.Unresolved);
         Assert.NotNull(fixture.Rooms.GetCoordinatorForAudit(
             startCreated.Lobby.MatchId));
+        var rotationState =
+            fixture.Rooms.GetRotationRecoveryStateForAudit(
+                rotationCreated.Lobby.MatchId);
+        Assert.NotNull(rotationState);
+        Assert.Equal(
+            TeamMatchInvitationRotationAttemptState.None,
+            rotationState.AttemptState);
+        Assert.Null(rotationState.AttemptId);
+        Assert.Null(rotationState.ExecutionId);
+        Assert.Null(rotationState.CandidateInvitationId);
         Assert.Equal(
             rotated.Invitation.InvitationId,
+            rotationState.InvitationId);
+        Assert.Equal(
+            rotationState.InvitationId,
             (await fixture.Registry.FindActiveAsync(
                 LobbyInvitationMode.TeamMatch,
                 rotationCreated.Lobby.MatchId))!.InvitationId);
+    }
+
+    [Fact]
+    public async Task ExpiredUnresolvedRotationIsCompletedThenReleasedExactly()
+    {
+        var fixture = new Fixture(true, batchSize: 1);
+        var created = await fixture.CreateAsync("host");
+        var originalId = created.Invitation!.Invitation!.InvitationId;
+        var rotation =
+            fixture.Rooms.BeginRegistryManagedV2Rotation(
+                created.Lobby!.MatchId,
+                "host").Lease!;
+        var rotated = await fixture.Registry.RotateAsync(
+            TeamMatchInvitationPolicy.RotationRequest(
+                rotation,
+                fixture.Clock)!);
+        Assert.True(rotated.IsIssued);
+        Assert.True(
+            fixture.Rooms.PublishRegistryManagedV2RotationCandidate(
+                rotation,
+                rotated.Invitation!.InvitationId));
+        Assert.True(
+            fixture.Rooms.MarkRegistryManagedV2RotationUnresolved(
+                rotation));
+        Assert.True(
+            fixture.Rooms
+                .RelinquishRegistryManagedV2RotationExecution(rotation));
+        fixture.Advance(TeamMatchLobbyService.WaitingLifetime);
+
+        var service = fixture.CreateService();
+        await service.RunOnceAsync(CancellationToken.None);
+        var candidateState =
+            fixture.Rooms.GetRotationRecoveryStateForAudit(
+                created.Lobby.MatchId);
+        Assert.NotNull(candidateState);
+        Assert.Equal(
+            TeamMatchInvitationRotationAttemptState.None,
+            candidateState.AttemptState);
+        Assert.Equal(
+            rotated.Invitation.InvitationId,
+            candidateState.InvitationId);
+
+        await service.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(
+            TeamMatchLobbyLifecycleState.Expired,
+            fixture.Rooms.GetLifecycleStateSnapshotForAudit(
+                created.Lobby.MatchId));
+        var original = await fixture.Registry
+            .FindInvitationByIdForAuditAsync(originalId);
+        var candidate = await fixture.Registry
+            .FindInvitationByIdForAuditAsync(
+                rotated.Invitation.InvitationId);
+        Assert.Equal(
+            LobbyInvitationReleaseReason.Rotated,
+            original!.ReleaseReason);
+        Assert.Equal(
+            LobbyInvitationReleaseReason.Expired,
+            candidate!.ReleaseReason);
+        Assert.NotNull(candidate.ReleasedAt);
+        Assert.Null(await fixture.Registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId));
+    }
+
+    [Fact]
+    public async Task MissingRegistryEvidenceRetainsLocalRecoveryCandidates()
+    {
+        var fixture = new Fixture(true);
+        var startCreated = await fixture.CreateReadyAsync("start-host");
+        var start = fixture.Rooms.BeginStart(
+            startCreated.Lobby!.MatchId,
+            "start-host").Lease!;
+        var pendingGame = fixture.Rooms.ConstructStart(start)!.Game;
+        await fixture.Registry.CloseAdmissionAsync(
+            LobbyInvitationMode.TeamMatch,
+            startCreated.Lobby.MatchId);
+        Assert.True(fixture.Rooms.MarkStartUnresolved(start));
+        Assert.True(await fixture.Registry.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            startCreated.Lobby.MatchId,
+            LobbyInvitationReleaseReason.Cancelled));
+
+        var rotationCreated = await fixture.CreateAsync("rotation-host");
+        var rotation = fixture.Rooms.BeginRegistryManagedV2Rotation(
+            rotationCreated.Lobby!.MatchId,
+            "rotation-host").Lease!;
+        var rotated = await fixture.Registry.RotateAsync(
+            TeamMatchInvitationPolicy.RotationRequest(
+                rotation,
+                fixture.Clock)!);
+        Assert.True(rotated.IsIssued);
+        Assert.True(
+            fixture.Rooms.PublishRegistryManagedV2RotationCandidate(
+                rotation,
+                rotated.Invitation!.InvitationId));
+        Assert.True(
+            fixture.Rooms.MarkRegistryManagedV2RotationUnresolved(
+                rotation));
+        Assert.True(
+            fixture.Rooms.RelinquishRegistryManagedV2RotationExecution(
+                rotation));
+        Assert.True(await fixture.Registry.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            rotationCreated.Lobby.MatchId,
+            LobbyInvitationReleaseReason.Cancelled));
+
+        await fixture.CreateService().RunOnceAsync(
+            CancellationToken.None);
+
+        var startState =
+            fixture.Rooms.GetStartRecoveryStateForAudit(
+                startCreated.Lobby.MatchId);
+        Assert.NotNull(startState);
+        Assert.True(startState.Unresolved);
+        Assert.Null(startState.ExecutionId);
+        Assert.Same(pendingGame, startState.PendingGame);
+        Assert.NotNull(startState.AttemptId);
+        var rotationState =
+            fixture.Rooms.GetRotationRecoveryStateForAudit(
+                rotationCreated.Lobby.MatchId);
+        Assert.NotNull(rotationState);
+        Assert.Equal(
+            TeamMatchInvitationRotationAttemptState.Unresolved,
+            rotationState.AttemptState);
+        Assert.Null(rotationState.ExecutionId);
+        Assert.Equal(
+            rotation.AttemptId,
+            rotationState.AttemptId);
+        Assert.Equal(
+            rotated.Invitation.InvitationId,
+            rotationState.CandidateInvitationId);
     }
 
     private sealed class Fixture

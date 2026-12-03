@@ -543,9 +543,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     cancellationToken);
             }
             catch (Exception exception)
-                when (exception is LobbyInvitationStorageException
-                    or NpgsqlException
-                    or InvalidOperationException)
+                when (exception is not OperationCanceledException)
             {
                 // One failed identity must not starve later candidates.
             }
@@ -2156,17 +2154,28 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         {
             var session = await this.OpenLockedSessionAsync(
                 cancellationToken);
+            TeamMatchStartLease? lease = null;
+            TeamMatchLobbyResult? result = null;
+            Exception? operationFailure = null;
             try
             {
                 var claimed = rooms.ClaimUnresolvedStart(matchId);
                 if (claimed.Lease is null)
                 {
-                    return new TeamMatchLobbyResult(
+                    result = new TeamMatchLobbyResult(
                         claimed.Status,
                         Error: claimed.Error);
+                    return result;
                 }
 
-                var lease = claimed.Lease;
+                lease = claimed.Lease;
+                if (this.beforeTeamMatchStartReconcile is not null)
+                {
+                    await this.beforeTeamMatchStartReconcile(
+                        lease,
+                        cancellationToken);
+                }
+
                 var current = await this.FindActiveAsync(
                     session.Connection,
                     session.Transaction,
@@ -2181,23 +2190,48 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         != TeamMatchStartInvitationIdentity.Open)
                 {
                     rooms.MarkStartUnresolved(lease);
-                    return new TeamMatchLobbyResult(
+                    result = new TeamMatchLobbyResult(
                         TeamMatchLobbyStatus.Conflict,
                         Error: "The Team Match start identity is unresolved.");
+                    return result;
                 }
 
                 if (MatchesClosedTeamMatchStart(current, lease))
                 {
-                    return rooms.PublishStarted(lease);
+                    result = rooms.PublishStarted(lease);
+                    return result;
                 }
 
                 rooms.RollbackStart(lease);
-                return new TeamMatchLobbyResult(
+                result = new TeamMatchLobbyResult(
                     TeamMatchLobbyStatus.Success);
+                return result;
+            }
+            catch (Exception failure)
+            {
+                operationFailure = failure;
+                throw;
             }
             finally
             {
-                await session.DisposeAsync();
+                if (lease is not null)
+                {
+                    rooms.MarkStartUnresolved(lease);
+                    rooms.RelinquishStartExecution(lease);
+                }
+
+                try
+                {
+                    await session.DisposeAsync();
+                }
+                catch (LobbyInvitationStorageException cleanupFailure)
+                    when (result is not null || operationFailure is not null)
+                {
+                    logger?.LogWarning(
+                        cleanupFailure,
+                        "Team Match start recovery cleanup failed after local finalization for {MatchId}.",
+                        matchId);
+                }
             }
         });
 
@@ -2210,13 +2244,24 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         {
             var session = await this.OpenLockedSessionAsync(
                 cancellationToken);
+            TeamMatchInvitationRotationLease? lease = null;
+            TeamMatchInvitationRotationResult? result = null;
+            Exception? operationFailure = null;
             try
             {
                 var claimed = rooms.ClaimUnresolvedRotation(matchId);
-                var lease = claimed.Lease;
+                lease = claimed.Lease;
                 if (lease is null)
                 {
-                    return claimed;
+                    result = claimed;
+                    return result;
+                }
+
+                if (this.beforeTeamMatchRotationReconcile is not null)
+                {
+                    await this.beforeTeamMatchRotationReconcile(
+                        lease,
+                        cancellationToken);
                 }
 
                 var current = await this.FindActiveAsync(
@@ -2227,44 +2272,65 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     this.GetCurrentTime(),
                     cancellationToken);
                 if (current is null
-                    || current.TargetId != lease.MatchId
-                    || current.OwnerGeneration != lease.OwnerGeneration
-                    || current.AdmissionExpiresAt
-                        != lease.WaitingDeadlineAt)
+                    || !MatchesTeamMatchRotation(
+                        current,
+                        lease,
+                        current.InvitationId)
+                    || current.InvitationId != lease.InvitationId
+                        && current.InvitationId
+                            != lease.CandidateInvitationId)
                 {
                     rooms.MarkRegistryManagedV2RotationUnresolved(
                         lease);
-                    return new TeamMatchInvitationRotationResult(
+                    result = new TeamMatchInvitationRotationResult(
                         TeamMatchInvitationRotationStatus.Conflict,
                         Error: "The Team Match rotation identity is unresolved.");
+                    return result;
                 }
 
                 if (current.InvitationId == lease.CandidateInvitationId)
                 {
-                    return rooms.CompleteRegistryManagedV2Rotation(
-                        lease,
-                        current.InvitationId)
+                    result = rooms.CompleteRegistryManagedV2Rotation(
+                            lease,
+                            current.InvitationId)
                         ? new TeamMatchInvitationRotationResult(
                             TeamMatchInvitationRotationStatus.Success)
                         : new TeamMatchInvitationRotationResult(
                             TeamMatchInvitationRotationStatus.Conflict);
+                    return result;
                 }
 
-                if (current.InvitationId == lease.InvitationId)
-                {
-                    rooms.RollbackRegistryManagedV2Rotation(lease);
-                    return new TeamMatchInvitationRotationResult(
-                        TeamMatchInvitationRotationStatus.Success);
-                }
-
-                rooms.MarkRegistryManagedV2RotationUnresolved(lease);
-                return new TeamMatchInvitationRotationResult(
-                    TeamMatchInvitationRotationStatus.Conflict,
-                    Error: "The Team Match rotation identity is unexpected.");
+                rooms.RollbackRegistryManagedV2Rotation(lease);
+                result = new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Success);
+                return result;
+            }
+            catch (Exception failure)
+            {
+                operationFailure = failure;
+                throw;
             }
             finally
             {
-                await session.DisposeAsync();
+                if (lease is not null)
+                {
+                    rooms.MarkRegistryManagedV2RotationUnresolved(lease);
+                    rooms.RelinquishRegistryManagedV2RotationExecution(
+                        lease);
+                }
+
+                try
+                {
+                    await session.DisposeAsync();
+                }
+                catch (LobbyInvitationStorageException cleanupFailure)
+                    when (result is not null || operationFailure is not null)
+                {
+                    logger?.LogWarning(
+                        cleanupFailure,
+                        "Team Match rotation recovery cleanup failed after local finalization for {MatchId}.",
+                        matchId);
+                }
             }
         });
 
@@ -2518,7 +2584,8 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             record.OwnerGeneration,
             lease.OwnerGeneration,
             StringComparison.Ordinal)
-        && record.AdmissionExpiresAt == lease.WaitingDeadlineAt;
+        && record.AdmissionExpiresAt == lease.WaitingDeadlineAt
+        && record.ReservationExpiresAt is null;
 
     private static async Task DisposeRotationSessionAsync(
         LockedSession session)
