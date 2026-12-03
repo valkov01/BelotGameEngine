@@ -190,9 +190,9 @@ internal static class TeamMatchLobbyEndpoints
     private static IResult? RegistryManagedBypass(
         string matchId,
         TeamMatchLobbyService rooms)
-        => rooms.IsRegistryManaged(matchId)
-            ? Results.Conflict(new ApiError(
-                "Use the Team Match V2 lobby controls for this match."))
+        => !rooms.Exists(matchId) || rooms.IsRegistryManaged(matchId)
+            ? Results.NotFound(new ApiError(
+                "Team Match not found."))
             : null;
 
     private static async Task<IResult> Render(

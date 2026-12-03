@@ -56,16 +56,17 @@ public sealed class TeamMatchMaintenanceTests
             fixture.CreateAsync("c"));
         fixture.Advance(TeamMatchLobbyService.WaitingLifetime);
 
-        await fixture.CreateService().RunOnceAsync(
+        var service = fixture.CreateService();
+        await service.RunOnceAsync(
             CancellationToken.None);
         var first = created.Count(item =>
             fixture.Rooms.GetLifecycleStateSnapshotForAudit(
                 item.Lobby!.MatchId)
             == TeamMatchLobbyLifecycleState.Expired);
-        await fixture.CreateService().RunOnceAsync(
+        await service.RunOnceAsync(
             CancellationToken.None);
         var second = created.Count(item =>
-            fixture.Rooms.GetLifecycleStateForAudit(
+            fixture.Rooms.GetLifecycleStateSnapshotForAudit(
                 item.Lobby!.MatchId)
             == TeamMatchLobbyLifecycleState.Expired);
 

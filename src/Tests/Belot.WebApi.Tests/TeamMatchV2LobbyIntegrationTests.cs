@@ -9,6 +9,7 @@ using Belot.WebApi;
 
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -70,6 +71,12 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             profileDisplayNameProvider: ProfileNames());
         using var factory = Configure(root);
         using var client = factory.CreateClient();
+        Assert.IsType<InMemoryLobbyInvitationRegistry>(
+            factory.Services.GetRequiredService<
+                ILobbyInvitationRegistry>());
+        Assert.IsType<InMemoryMultiplayerRoomRepository>(
+            factory.Services.GetRequiredService<
+                IMultiplayerPrestartRepository>());
 
         var creation = await SendAsync(
             client,
@@ -168,7 +175,7 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             BasePath + "/" + matchId);
         Assert.Equal(HttpStatusCode.OK, memberGet.StatusCode);
         Assert.Equal(
-            HttpStatusCode.Conflict,
+            HttpStatusCode.NotFound,
             (await SendAsync(
                 client,
                 "bypass",
@@ -349,7 +356,7 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                 client,
                 "controls-guest",
                 HttpMethod.Post,
-                BasePath + "/invitations/admit",
+                BasePath + "/invitations/redeem",
                 JsonSerializer.Serialize(new
                 {
                     pin,
@@ -419,7 +426,19 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                 method,
                 requestPath,
                 body);
-            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            var missing = await SendAsync(
+                client,
+                "controls-host",
+                method,
+                requestPath.Replace(
+                    matchId,
+                    "missing-match",
+                    StringComparison.Ordinal),
+                body);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.Equal(
+                await missing.Content.ReadAsStringAsync(),
+                await response.Content.ReadAsStringAsync());
         }
 
         var legacyHostRequests = new[]
@@ -442,14 +461,25 @@ public sealed class TeamMatchV2LobbyIntegrationTests
         };
         foreach (var (method, requestPath, body) in legacyHostRequests)
         {
+            var response = await SendAsync(
+                client,
+                "outsider",
+                method,
+                requestPath,
+                body);
+            var missing = await SendAsync(
+                client,
+                "outsider",
+                method,
+                requestPath.Replace(
+                    matchId,
+                    "missing-match",
+                    StringComparison.Ordinal),
+                body);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
             Assert.Equal(
-                HttpStatusCode.Conflict,
-                (await SendAsync(
-                    client,
-                    "outsider",
-                    method,
-                    requestPath,
-                    body)).StatusCode);
+                await missing.Content.ReadAsStringAsync(),
+                await response.Content.ReadAsStringAsync());
         }
 
         var legacy = await SendAsync(
@@ -948,9 +978,18 @@ public sealed class TeamMatchV2LobbyIntegrationTests
         using var root = new ApiFactory();
         using var factory = Configure(root);
         using var client = factory.CreateClient();
-        var (matchId, _, _) = await CreateAsync(
+        var creation = await SendAsync(
             client,
-            "results-host");
+            "results-host",
+            HttpMethod.Post,
+            BasePath,
+            """{"barometerEnabled":false}""");
+        Assert.Equal(HttpStatusCode.Created, creation.StatusCode);
+        var matchId = JsonDocument.Parse(
+            await creation.Content.ReadAsStringAsync()).RootElement
+            .GetProperty("lobby")
+            .GetProperty("matchId")
+            .GetString()!;
         var path = BasePath + "/" + matchId;
         await FillBotsAsync(
             client,
@@ -964,6 +1003,19 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                 "results-host",
                 HttpMethod.Post,
                 path + "/start")).StatusCode);
+        var hiddenResults = await SendAsync(
+            client,
+            "results-host",
+            HttpMethod.Get,
+            path + "/results");
+        Assert.Equal(HttpStatusCode.OK, hiddenResults.StatusCode);
+        var hiddenJson = JsonDocument.Parse(
+            await hiddenResults.Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal(
+            JsonValueKind.Null,
+            hiddenJson.GetProperty("team1TotalPoints").ValueKind);
+        Assert.Empty(
+            hiddenJson.GetProperty("comparedDeals").EnumerateArray());
 
         var rooms = factory.Services
             .GetRequiredService<TeamMatchLobbyService>();
@@ -1157,6 +1209,77 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                     .TryGetProperty("429", out _));
             }
         }
+
+        var documentedOperations = paths.EnumerateObject()
+            .Where(path =>
+                path.Name.StartsWith(
+                    BasePath,
+                    StringComparison.Ordinal))
+            .SelectMany(path =>
+                path.Value.EnumerateObject()
+                    .Select(operation =>
+                        operation.Name.ToUpperInvariant()
+                        + " "
+                        + path.Name))
+            .ToHashSet(StringComparer.Ordinal);
+        var actualOperations = root.Services
+            .GetServices<EndpointDataSource>()
+            .SelectMany(source => source.Endpoints)
+            .OfType<RouteEndpoint>()
+            .Where(endpoint =>
+                endpoint.RoutePattern.RawText is not null
+                && endpoint.RoutePattern.RawText.StartsWith(
+                    BasePath,
+                    StringComparison.Ordinal))
+            .SelectMany(endpoint =>
+                endpoint.Metadata
+                    .GetMetadata<HttpMethodMetadata>()!
+                    .HttpMethods
+                    .Select(method =>
+                        method + " "
+                        + endpoint.RoutePattern.RawText.TrimEnd('/')))
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.Equal(documentedOperations, actualOperations);
+        Assert.DoesNotContain(
+            documentedOperations,
+            operation => operation.Contains(
+                BasePath + "/lobbies",
+                StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            documentedOperations,
+            operation => operation.Contains(
+                "/invitations/admit",
+                StringComparison.Ordinal));
+
+        using var authRoot = new ApiFactory();
+        using var authFactory = Configure(authRoot);
+        using var authClient = authFactory.CreateClient();
+        foreach (var operation in documentedOperations)
+        {
+            var separator = operation.IndexOf(' ');
+            var method = new HttpMethod(
+                operation[..separator]);
+            var path = operation[(separator + 1)..]
+                .Replace(
+                    "{matchId}",
+                    "missing-match",
+                    StringComparison.Ordinal)
+                .Replace(
+                    "{invitationId}",
+                    "missing-invitation",
+                    StringComparison.Ordinal);
+            using var request = new HttpRequestMessage(
+                method,
+                path);
+            using var unauthorized = await authClient.SendAsync(
+                request);
+            Assert.Equal(
+                HttpStatusCode.Unauthorized,
+                unauthorized.StatusCode);
+            Assert.Equal(
+                "no-store",
+                unauthorized.Headers.CacheControl!.ToString());
+        }
     }
 
     [Fact]
@@ -1200,6 +1323,45 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             "10.0.0.5");
         Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
         Assert.NotNull(limited.Headers.RetryAfter);
+
+        using var ipRoot = new ApiFactory();
+        using var ipFactory = Configure(
+            ipRoot,
+            new Dictionary<string, string?>
+            {
+                ["Multiplayer:V2:Enabled"] = "true",
+                ["Multiplayer:Maintenance:Enabled"] = "true",
+                ["Multiplayer:V2:RedemptionIpPerMinute"] = "2",
+                ["Multiplayer:V2:RedemptionUserPerMinute"] = "100",
+            });
+        using var ipClient = ipFactory.CreateClient();
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                ipClient,
+                "ip-a",
+                HttpMethod.Post,
+                "/api/multiplayer/v2/lobbies/redeem",
+                """{"pin":"invalid"}""",
+                "10.0.0.9")).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                ipClient,
+                "ip-b",
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                """{"linkToken":"invalid"}""",
+                "10.0.0.9")).StatusCode);
+        var ipLimited = await SendAsync(
+            ipClient,
+            "ip-c",
+            HttpMethod.Post,
+            BasePath + "/invitations/redeem",
+            """{"pin":"invalid","table":1,"seat":"East"}""",
+            "10.0.0.9");
+        Assert.Equal(HttpStatusCode.TooManyRequests, ipLimited.StatusCode);
+        Assert.NotNull(ipLimited.Headers.RetryAfter);
     }
 
     [MultiplayerPrestartRepositoryTests.PostgresPrestartFact]
@@ -1295,7 +1457,7 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                     client,
                     "postgres-guest",
                     HttpMethod.Post,
-                    BasePath + "/invitations/admit",
+                    BasePath + "/invitations/redeem",
                     JsonSerializer.Serialize(new
                     {
                         pin,

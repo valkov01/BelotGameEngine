@@ -235,8 +235,8 @@ internal static class TeamMatchHostEndpoints
     private static IResult? RegistryManagedBypass(
         string matchId,
         TeamMatchLobbyService rooms) =>
-        rooms.IsRegistryManaged(matchId)
-            ? Results.Conflict(new ApiError(
-                "Use the Team Match V2 live endpoints for this match."))
+        !rooms.Exists(matchId) || rooms.IsRegistryManaged(matchId)
+            ? Results.NotFound(new ApiError(
+                "Team Match not found."))
             : null;
 }

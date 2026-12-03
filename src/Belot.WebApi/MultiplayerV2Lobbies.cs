@@ -208,13 +208,11 @@ internal static class TeamMatchV2LobbyEndpoints
     {
         Map(endpoints.MapGroup("/api/team-matches/v2")
             .RequireAuthorization("Multiplayer"));
-        Map(endpoints.MapGroup("/api/team-matches/v2/lobbies")
-            .RequireAuthorization("Multiplayer"));
     }
 
     private static void Map(RouteGroupBuilder group)
     {
-        group.MapPost("/", CreateAsync)
+        group.MapPost("", CreateAsync)
             .WithMetadata(new MultiplayerV2RateMetadata(MultiplayerV2RateKind.Create))
             .WithSummary("Create a registry-managed Team Match lobby")
             .Produces<CreateTeamMatchV2Response>(201)
@@ -225,11 +223,6 @@ internal static class TeamMatchV2LobbyEndpoints
             .Produces<TeamMatchV2InvitationPreviewResponse>()
             .Produces(400).Produces(401).Produces(404).Produces(429);
         group.MapPost("/invitations/redeem", RedeemAsync)
-            .WithMetadata(new MultiplayerV2RateMetadata(MultiplayerV2RateKind.Redeem))
-            .WithSummary("Admit to a selected Team Match table and seat")
-            .Produces<TeamMatchV2LobbyResponse>()
-            .Produces(400).Produces(401).Produces(404).Produces(409).Produces(429);
-        group.MapPost("/invitations/admit", RedeemAsync)
             .WithMetadata(new MultiplayerV2RateMetadata(MultiplayerV2RateKind.Redeem))
             .WithSummary("Admit to a selected Team Match table and seat")
             .Produces<TeamMatchV2LobbyResponse>()

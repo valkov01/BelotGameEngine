@@ -738,6 +738,14 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
+    internal bool Exists(string matchId)
+    {
+        lock (this.gate)
+        {
+            return this.Find(matchId) is not null;
+        }
+    }
+
     internal bool IsRegistryManagedLive(string matchId)
     {
         lock (this.gate)

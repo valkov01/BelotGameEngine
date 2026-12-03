@@ -3577,28 +3577,33 @@ public sealed class PostgresLobbyInvitationRegistryTests
     public async Task MaintenanceCompensationFailureDoesNotStarveLaterIdentity()
     {
         await using var context = await TestDatabase.CreateAsync();
-        var publishedTargets = new Queue<string>();
-        string? permanentlyFailing = null;
+        var initialCompensationAttempts = true;
+        var identities = new List<TeamMatchCompensationIdentity>();
+        Guid? permanentlyFailingInvitationId = null;
         var rooms = CreateTeamRooms(
             context,
-            candidate =>
-            {
-                publishedTargets.Enqueue(candidate.MatchId);
-                throw new InvalidOperationException(
-                    "publication failed");
-            });
-        var attempts = new Dictionary<string, int>(
-            StringComparer.Ordinal);
+            _ => throw new InvalidOperationException(
+                "publication failed"));
+        var attempts = new Dictionary<Guid, int>();
         var registry = context.CreateRegistry(
             new DeterministicRandom(
                 new[] { 971, 972 },
                 initialFillSequence: 1150),
             beforeCompensate: (identity, _) =>
             {
-                permanentlyFailing ??= publishedTargets.Peek();
-                attempts[identity.TargetId] =
-                    attempts.GetValueOrDefault(identity.TargetId) + 1;
-                return identity.TargetId == permanentlyFailing
+                attempts[identity.InvitationId] =
+                    attempts.GetValueOrDefault(
+                        identity.InvitationId) + 1;
+                if (initialCompensationAttempts)
+                {
+                    identities.Add(identity);
+                    return Task.FromException(
+                        new IOException(
+                            "initial compensation failed"));
+                }
+
+                return identity.InvitationId
+                    == permanentlyFailingInvitationId
                     ? Task.FromException(
                         new IOException(
                             "persistent failure"))
@@ -3611,11 +3616,23 @@ public sealed class PostgresLobbyInvitationRegistryTests
             () => service.CreateAsync(
                 "first",
                 new CreateTeamMatchRequest()));
-        var firstTarget = permanentlyFailing!;
-        await Assert.ThrowsAsync<InvalidOperationException>(
+        await Assert.ThrowsAsync<IOException>(
             () => service.CreateAsync(
                 "second",
                 new CreateTeamMatchRequest()));
+        Assert.Equal(
+            2,
+            registry.PendingTeamMatchCompensationCountForAudit());
+        permanentlyFailingInvitationId = identities
+            .OrderBy(identity => identity.InvitationId)
+            .First()
+            .InvitationId;
+        var laterInvitationId = identities
+            .Single(identity =>
+                identity.InvitationId
+                    != permanentlyFailingInvitationId)
+            .InvitationId;
+        initialCompensationAttempts = false;
 
         var maintenance = new TeamMatchMaintenanceService(
             Options.Create(
@@ -3644,11 +3661,19 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.All(attempts.Values, count => Assert.True(count > 0));
         Assert.NotNull(await registry.FindActiveAsync(
             LobbyInvitationMode.TeamMatch,
-            firstTarget));
+            identities.Single(identity =>
+                    identity.InvitationId
+                        == permanentlyFailingInvitationId)
+                .TargetId));
         Assert.Null(await registry.FindActiveAsync(
             LobbyInvitationMode.TeamMatch,
-            publishedTargets.Single(
-                target => target != firstTarget)));
+            identities.Single(identity =>
+                    identity.InvitationId
+                        == laterInvitationId)
+                .TargetId));
+        Assert.True(
+            attempts[permanentlyFailingInvitationId.Value] > 1);
+        Assert.True(attempts[laterInvitationId] > 1);
     }
 
     [PostgresInvitationFact]
