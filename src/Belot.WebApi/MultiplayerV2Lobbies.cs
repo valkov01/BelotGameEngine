@@ -88,6 +88,17 @@ public sealed record TeamMatchV2SeatResponse(
     string? BotProfileId,
     string? DisplayName);
 
+/// <summary>Authoritative Team Match lobby lifecycle state.</summary>
+public enum TeamMatchV2LifecycleState
+{
+    Waiting,
+    Starting,
+    Started,
+    Completed,
+    Cancelled,
+    Expired,
+}
+
 /// <summary>Team Match lobby information visible to an admitted member.</summary>
 public sealed record TeamMatchV2LobbyResponse(
     string MatchId,
@@ -98,6 +109,8 @@ public sealed record TeamMatchV2LobbyResponse(
     int ScheduledDeals,
     bool BarometerEnabled,
     bool IsStarted,
+    TeamMatchV2LifecycleState LifecycleState,
+    DateTimeOffset WaitingDeadlineAt,
     TeamMatchV2SeatAddressResponse YourSeat,
     IReadOnlyList<TeamMatchV2SeatResponse> Seats);
 
@@ -222,6 +235,48 @@ internal static class TeamMatchV2LobbyEndpoints
             .WithSummary("Get a member-scoped Team Match lobby")
             .Produces<TeamMatchV2LobbyResponse>()
             .Produces(401).Produces(404);
+        group.MapPost("/{matchId}/seat", MoveAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Move to another waiting Team Match seat")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapPost("/{matchId}/bots", SetBotAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Assign, change or remove a Team Match bot (host only)")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapPost("/{matchId}/reservations", ReserveAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Reserve or release a named Team Match seat (host only)")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapPost("/{matchId}/invitations/rotate", RotateAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Regenerate the Team Match invitation (host only)")
+            .Produces<MultiplayerV2InvitationResponse>()
+            .Produces(401).Produces(403).Produces(404).Produces(409)
+            .Produces(429).Produces(503);
+        group.MapPost("/{matchId}/start", StartAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Start the registry-managed Team Match (host only)")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(401).Produces(403).Produces(404).Produces(409)
+            .Produces(429);
+        group.MapPost("/{matchId}/cancel", CancelAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Cancel the waiting Team Match (host only)")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(401).Produces(403).Produces(404).Produces(409)
+            .Produces(429);
     }
 
     private static async Task<IResult> CreateAsync(
@@ -244,7 +299,12 @@ internal static class TeamMatchV2LobbyEndpoints
                         $"/api/team-matches/v2/{result.Lobby!.MatchId}",
                         new CreateTeamMatchV2Response(
                             await ProjectAsync(
-                                result.Lobby,
+                                GetSnapshot(
+                                    result.Lobby.MatchId,
+                                    caller,
+                                    rooms)
+                                ?? throw new InvalidOperationException(
+                                    "A created Team Match could not be read."),
                                 caller,
                                 rooms,
                                 names,
@@ -323,17 +383,15 @@ internal static class TeamMatchV2LobbyEndpoints
             return AdmissionResult(result);
         }
 
-        var lobby = rooms.Get(
+        var snapshot = GetSnapshot(
             result.Preview!.MatchId,
-            UserId(caller));
-        if (lobby.Status != TeamMatchLobbyStatus.Success)
-        {
-            throw new InvalidOperationException(
+            caller,
+            rooms)
+            ?? throw new InvalidOperationException(
                 "An admitted Team Match member could not read the lobby.");
-        }
 
         return Results.Ok(await ProjectAsync(
-            lobby.Lobby!,
+            snapshot,
             caller,
             rooms,
             names,
@@ -347,12 +405,13 @@ internal static class TeamMatchV2LobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var result = rooms.GetRegistryManagedV2(
+        var result = GetSnapshot(
             matchId,
-            UserId(caller));
-        return result.Status == TeamMatchLobbyStatus.Success
+            caller,
+            rooms);
+        return result is not null
             ? Results.Ok(await ProjectAsync(
-                result.Lobby!,
+                result,
                 caller,
                 rooms,
                 names,
@@ -383,6 +442,247 @@ internal static class TeamMatchV2LobbyEndpoints
                 "Unexpected Team Match invitation admission result."),
         };
 
+    private static async Task<IResult> MoveAsync(
+        string matchId,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)]
+        MoveTeamMatchSeatRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = GetSnapshot(matchId, caller, rooms);
+        if (snapshot is null)
+        {
+            return Results.NotFound(new ApiError("Team Match not found."));
+        }
+
+        return await MutationAsync(
+            matchId,
+            rooms.Move(matchId, UserId(caller), request),
+            caller,
+            rooms,
+            names,
+            cancellationToken);
+    }
+
+    private static async Task<IResult> SetBotAsync(
+        string matchId,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)]
+        SetTeamMatchBotRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = GetSnapshot(matchId, caller, rooms);
+        if (snapshot is null)
+        {
+            return Results.NotFound(new ApiError("Team Match not found."));
+        }
+
+        if (!IsHost(snapshot))
+        {
+            return Results.Forbid();
+        }
+
+        return await MutationAsync(
+            matchId,
+            rooms.SetBot(matchId, UserId(caller), request),
+            caller,
+            rooms,
+            names,
+            cancellationToken);
+    }
+
+    private static async Task<IResult> ReserveAsync(
+        string matchId,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)]
+        ReserveTeamMatchSeatRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = GetSnapshot(matchId, caller, rooms);
+        if (snapshot is null)
+        {
+            return Results.NotFound(new ApiError("Team Match not found."));
+        }
+
+        if (!IsHost(snapshot))
+        {
+            return Results.Forbid();
+        }
+
+        return await MutationAsync(
+            matchId,
+            rooms.Reserve(matchId, UserId(caller), request),
+            caller,
+            rooms,
+            names,
+            cancellationToken);
+    }
+
+    private static async Task<IResult> RotateAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        TeamMatchCoordinatedRotationService rotation,
+        CancellationToken cancellationToken)
+    {
+        if (GetSnapshot(matchId, caller, rooms) is null)
+        {
+            return Results.NotFound(new ApiError("Team Match not found."));
+        }
+
+        var result = await rotation.RotateAsync(
+            matchId,
+            UserId(caller),
+            cancellationToken);
+        return result.Status switch
+        {
+            TeamMatchInvitationRotationStatus.Success when
+                result.Invitation is { IsIssued: true } issued =>
+                    Results.Ok(new MultiplayerV2InvitationResponse(
+                        issued.Code!,
+                        issued.LinkToken!)),
+            TeamMatchInvitationRotationStatus.Invalid =>
+                Results.BadRequest(new ApiError(
+                    result.Error ?? "Invalid Team Match invitation request.")),
+            TeamMatchInvitationRotationStatus.Forbidden =>
+                Results.Forbid(),
+            TeamMatchInvitationRotationStatus.NotFound =>
+                Results.NotFound(new ApiError("Team Match not found.")),
+            TeamMatchInvitationRotationStatus.Conflict =>
+                Results.Conflict(new ApiError(
+                    result.Error ?? "The Team Match state has changed.")),
+            TeamMatchInvitationRotationStatus.AllocationFailed =>
+                Results.StatusCode(
+                    StatusCodes.Status503ServiceUnavailable),
+            _ => throw new InvalidOperationException(
+                "Unexpected Team Match invitation rotation result."),
+        };
+    }
+
+    private static async Task<IResult> StartAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        TeamMatchCoordinatedStartService start,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        if (GetSnapshot(matchId, caller, rooms) is null)
+        {
+            return Results.NotFound(new ApiError("Team Match not found."));
+        }
+
+        return await MutationAsync(
+            matchId,
+            await start.StartAsync(
+                matchId,
+                UserId(caller),
+                cancellationToken),
+            caller,
+            rooms,
+            names,
+            cancellationToken);
+    }
+
+    private static async Task<IResult> CancelAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        TeamMatchCoordinatedLifecycleService lifecycle,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        if (GetSnapshot(matchId, caller, rooms) is null)
+        {
+            return Results.NotFound(new ApiError("Team Match not found."));
+        }
+
+        var result = await lifecycle.CancelAsync(
+            matchId,
+            UserId(caller),
+            cancellationToken);
+        if (result.Status == TeamMatchTerminalStatus.Success)
+        {
+            return await ProjectResultAsync(
+                matchId,
+                caller,
+                rooms,
+                names,
+                cancellationToken);
+        }
+
+        return result.Status switch
+        {
+            TeamMatchTerminalStatus.Forbidden => Results.Forbid(),
+            TeamMatchTerminalStatus.NotFound =>
+                Results.NotFound(new ApiError("Team Match not found.")),
+            TeamMatchTerminalStatus.Conflict =>
+                Results.Conflict(new ApiError(
+                    result.Error ?? "The Team Match state has changed.")),
+            _ => throw new InvalidOperationException(
+                "Unexpected Team Match cancellation result."),
+        };
+    }
+
+    private static async Task<IResult> MutationAsync(
+        string matchId,
+        TeamMatchLobbyResult result,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken) =>
+        result.Status == TeamMatchLobbyStatus.Success
+            ? await ProjectResultAsync(
+                matchId,
+                caller,
+                rooms,
+                names,
+                cancellationToken)
+            : result.Status switch
+            {
+                TeamMatchLobbyStatus.Invalid =>
+                    Results.BadRequest(new ApiError(
+                        result.Error ?? "Invalid Team Match request.")),
+                TeamMatchLobbyStatus.Forbidden => Results.Forbid(),
+                TeamMatchLobbyStatus.NotFound =>
+                    Results.NotFound(new ApiError("Team Match not found.")),
+                TeamMatchLobbyStatus.Conflict =>
+                    Results.Conflict(new ApiError(
+                        result.Error ?? "The Team Match state has changed.")),
+                _ => throw new InvalidOperationException(
+                    "Unexpected Team Match lobby mutation result."),
+            };
+
+    private static async Task<IResult> ProjectResultAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = GetSnapshot(
+            matchId,
+            caller,
+            rooms);
+        if (snapshot is null)
+        {
+            return Results.NotFound(new ApiError("Team Match not found."));
+        }
+
+        return Results.Ok(await ProjectAsync(
+            snapshot,
+            caller,
+            rooms,
+            names,
+            cancellationToken));
+    }
+
     private static TeamMatchV2InvitationPreviewResponse Project(
         TeamMatchSeatPreview preview) =>
         new(
@@ -398,12 +698,13 @@ internal static class TeamMatchV2LobbyEndpoints
         new(address.Table, address.Seat);
 
     private static async Task<TeamMatchV2LobbyResponse> ProjectAsync(
-        TeamMatchLobbyDto lobby,
+        TeamMatchV2LobbySnapshot snapshot,
         ClaimsPrincipal caller,
         TeamMatchLobbyService rooms,
         IProfileDisplayNameProvider profiles,
         CancellationToken cancellationToken)
     {
+        var lobby = snapshot.Lobby;
         var owners = rooms.GetMemberOwnerIds(lobby.MatchId, UserId(caller));
         var resolved = owners is { Count: > 0 }
             ? await profiles.ResolveAsync(
@@ -439,9 +740,42 @@ internal static class TeamMatchV2LobbyEndpoints
             lobby.ScheduledDeals,
             lobby.BarometerEnabled,
             lobby.IsStarted,
+            Project(snapshot.LifecycleState),
+            snapshot.WaitingDeadlineAt,
             Project(lobby.YourSeat),
             seats);
     }
+
+    private static TeamMatchV2LifecycleState Project(
+        TeamMatchLobbyLifecycleState state) =>
+        state switch
+        {
+            TeamMatchLobbyLifecycleState.Waiting =>
+                TeamMatchV2LifecycleState.Waiting,
+            TeamMatchLobbyLifecycleState.Starting =>
+                TeamMatchV2LifecycleState.Starting,
+            TeamMatchLobbyLifecycleState.Started =>
+                TeamMatchV2LifecycleState.Started,
+            TeamMatchLobbyLifecycleState.Completed =>
+                TeamMatchV2LifecycleState.Completed,
+            TeamMatchLobbyLifecycleState.Cancelled =>
+                TeamMatchV2LifecycleState.Cancelled,
+            TeamMatchLobbyLifecycleState.Expired =>
+                TeamMatchV2LifecycleState.Expired,
+            _ => throw new ArgumentOutOfRangeException(nameof(state)),
+        };
+
+    private static TeamMatchV2LobbySnapshot? GetSnapshot(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms) =>
+        rooms.GetRegistryManagedV2Snapshot(
+            matchId,
+            UserId(caller));
+
+    private static bool IsHost(TeamMatchV2LobbySnapshot snapshot) =>
+        snapshot.Lobby.Seats.Any(
+            seat => seat.IsHost && seat.IsYou);
 
     private static (
         string? Value,

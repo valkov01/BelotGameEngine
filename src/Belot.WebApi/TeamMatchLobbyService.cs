@@ -130,6 +130,11 @@ internal sealed record TeamMatchLobbyResult(
     string? InvitationCode = null,
     string? Error = null);
 
+internal sealed record TeamMatchV2LobbySnapshot(
+    TeamMatchLobbyDto Lobby,
+    TeamMatchLobbyLifecycleState LifecycleState,
+    DateTimeOffset WaitingDeadlineAt);
+
 internal sealed record TeamMatchStartLease(
     string MatchId,
     string HostUserId,
@@ -944,6 +949,20 @@ internal sealed partial class TeamMatchLobbyService
         string matchId,
         string callerUserId)
     {
+        var snapshot = this.GetRegistryManagedV2Snapshot(
+            matchId,
+            callerUserId);
+        return snapshot is null
+            ? new TeamMatchLobbyResult(TeamMatchLobbyStatus.NotFound)
+            : new TeamMatchLobbyResult(
+                TeamMatchLobbyStatus.Success,
+                snapshot.Lobby);
+    }
+
+    internal TeamMatchV2LobbySnapshot? GetRegistryManagedV2Snapshot(
+        string matchId,
+        string callerUserId)
+    {
         lock (this.gate)
         {
             var match = this.Find(matchId);
@@ -953,14 +972,14 @@ internal sealed partial class TeamMatchLobbyService
                     != TeamMatchLobbyLifecycleVersion.V2
                 || !IsMember(match, callerUserId))
             {
-                return new TeamMatchLobbyResult(
-                    TeamMatchLobbyStatus.NotFound);
+                return null;
             }
 
             this.ExpireWaiting(match);
-            return new TeamMatchLobbyResult(
-                TeamMatchLobbyStatus.Success,
-                View(match, callerUserId));
+            return new TeamMatchV2LobbySnapshot(
+                View(match, callerUserId),
+                match.LifecycleState,
+                match.WaitingDeadlineAt);
         }
     }
 
@@ -1925,10 +1944,14 @@ internal sealed partial class TeamMatchLobbyService
                 or TeamMatchLobbyLifecycleState.Cancelled
                 or TeamMatchLobbyLifecycleState.Expired)
             {
-                return new TeamMatchTerminalResult(
-                    TeamMatchTerminalStatus.Success,
-                    ViewTerminal(room, userId),
-                    room.TerminalRelease);
+                return room.LifecycleState == terminal
+                    ? new TeamMatchTerminalResult(
+                        TeamMatchTerminalStatus.Success,
+                        ViewTerminal(room, userId),
+                        room.TerminalRelease)
+                    : new TeamMatchTerminalResult(
+                        TeamMatchTerminalStatus.Conflict,
+                        Error: $"The Team Match is already {room.LifecycleState.ToString().ToLowerInvariant()}.");
             }
 
             if (room.StartAttemptId is not null

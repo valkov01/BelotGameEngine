@@ -553,6 +553,113 @@
         }
       }
     },
+    "/api/team-matches/v2/{matchId}/seat": {
+      "post": {
+        "operationId": "moveTeamMatchV2Seat",
+        "summary": "Move to another waiting Team Match seat",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2MoveRequest" } } } },
+        "responses": {
+          "200": { "description": "Member-scoped lobby after the move.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "400": { "description": "Invalid seat address." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, match missing or caller not a member." },
+          "409": { "description": "The seat is unavailable or the lobby is no longer waiting." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/bots": {
+      "post": {
+        "operationId": "setTeamMatchV2Bot",
+        "summary": "Assign, change or remove a Team Match bot",
+        "description": "Host only. A null profile removes the bot.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2BotRequest" } } } },
+        "responses": {
+          "200": { "description": "Member-scoped lobby after the bot change.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "400": { "description": "Invalid seat or bot profile." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, match missing or caller not a member." },
+          "409": { "description": "The seat is occupied or the lobby is no longer waiting." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/reservations": {
+      "post": {
+        "operationId": "reserveTeamMatchV2Seat",
+        "summary": "Reserve or release a named Team Match seat",
+        "description": "Host only. A null reserved account removes the reservation. Named invitation acceptance is not part of this endpoint.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2ReservationRequest" } } } },
+        "responses": {
+          "200": { "description": "Safe member-scoped lobby after the reservation change.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "400": { "description": "Invalid seat or account ID." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, match missing or caller not a member." },
+          "409": { "description": "The seat or account is unavailable, or the lobby is no longer waiting." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/invitations/rotate": {
+      "post": {
+        "operationId": "rotateTeamMatchV2Invitation",
+        "summary": "Regenerate the Team Match invitation",
+        "description": "Host only. The new PIN and link token are returned only by this issuance response.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "New credentials, shown only to the host.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MultiplayerV2InvitationResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, match missing or caller not a member." },
+          "409": { "description": "Invitation regeneration is unavailable in the current lifecycle state." },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "description": "Invitation allocation unavailable." }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/start": {
+      "post": {
+        "operationId": "startTeamMatchV2Lobby",
+        "summary": "Start the registry-managed Team Match",
+        "description": "Host only. All eight seats must contain a human or bot; start closes admission through the coordinated invitation registry.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Started lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, match missing or caller not a member." },
+          "409": { "description": "The match is incomplete, no longer waiting, or a coordinated transition is in progress." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/cancel": {
+      "post": {
+        "operationId": "cancelTeamMatchV2Lobby",
+        "summary": "Cancel a waiting Team Match",
+        "description": "Host only. Cancellation releases coordinated admission credentials and all named waiting reservations.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Cancelled lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Feature disabled, match missing or caller not a member." },
+          "409": { "description": "Only a waiting match can be cancelled, or a coordinated transition is in progress." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
     "/api/multiplayer/lobbies": {
       "post": {
         "operationId": "createMultiplayerLobby",
@@ -1016,9 +1123,35 @@
           "displayName": { "type": "string", "nullable": true }
         }
       },
+      "TeamMatchV2MoveRequest": {
+        "type": "object",
+        "required": ["table", "seat"],
+        "properties": {
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] }
+        }
+      },
+      "TeamMatchV2BotRequest": {
+        "type": "object",
+        "required": ["table", "seat"],
+        "properties": {
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "botProfileId": { "type": "string", "nullable": true, "enum": ["random", "beginner", "skilled", "expert", "master"] }
+        }
+      },
+      "TeamMatchV2ReservationRequest": {
+        "type": "object",
+        "required": ["table", "seat"],
+        "properties": {
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "reservedUserId": { "type": "string", "nullable": true, "maxLength": 128, "description": "Stable authenticated account ID; never returned by lobby responses." }
+        }
+      },
       "TeamMatchV2LobbyResponse": {
         "type": "object",
-        "required": ["matchId", "name", "team1Name", "team2Name", "scheduledDeals", "barometerEnabled", "isStarted", "yourSeat", "seats"],
+        "required": ["matchId", "name", "team1Name", "team2Name", "scheduledDeals", "barometerEnabled", "isStarted", "lifecycleState", "waitingDeadlineAt", "yourSeat", "seats"],
         "properties": {
           "matchId": { "type": "string" },
           "name": { "type": "string" },
@@ -1028,6 +1161,8 @@
           "scheduledDeals": { "type": "integer" },
           "barometerEnabled": { "type": "boolean" },
           "isStarted": { "type": "boolean" },
+          "lifecycleState": { "type": "string", "enum": ["Waiting", "Starting", "Started", "Completed", "Cancelled", "Expired"] },
+          "waitingDeadlineAt": { "type": "string", "format": "date-time", "description": "Authoritative deadline for waiting-lobby admission and mutations." },
           "yourSeat": { "$ref": "#/components/schemas/TeamMatchV2SeatAddressResponse" },
           "seats": { "type": "array", "items": { "$ref": "#/components/schemas/TeamMatchV2SeatResponse" } }
         }

@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 
 using Npgsql;
 
@@ -290,6 +291,324 @@ public sealed class TeamMatchV2LobbyIntegrationTests
     }
 
     [Fact]
+    public async Task WaitingControlsAreMemberScopedAndCannotUseLegacyRoutes()
+    {
+        using var root = new ApiFactory(
+            profileDisplayNameProvider: ProfileNames());
+        var clock = new CoordinatedMultiplayerStartTests.Clock();
+        using var factory = Configure(root, clock: clock);
+        using var client = factory.CreateClient();
+        var (matchId, pin, _) = await CreateAsync(
+            client,
+            "controls-host");
+        var path = BasePath + "/" + matchId;
+        var legacyPath = "/api/team-matches/" + matchId;
+
+        var initial = JsonDocument.Parse(
+            await (await SendAsync(
+                client,
+                "controls-host",
+                HttpMethod.Get,
+                path)).Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal(
+            "Waiting",
+            initial.GetProperty("lifecycleState").GetString());
+        Assert.Equal(
+            clock.GetUtcNow() + TeamMatchLobbyService.WaitingLifetime,
+            initial.GetProperty("waitingDeadlineAt").GetDateTimeOffset());
+
+        foreach (var control in new[]
+                 {
+                     "/seat",
+                     "/bots",
+                     "/reservations",
+                     "/invitations/rotate",
+                     "/start",
+                     "/cancel",
+                 })
+        {
+            var response = await SendAsync(
+                client,
+                "outsider",
+                HttpMethod.Post,
+                path + control);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        }
+
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "controls-guest",
+                HttpMethod.Post,
+                BasePath + "/invitations/admit",
+                JsonSerializer.Serialize(new
+                {
+                    pin,
+                    table = 1,
+                    seat = PlayerPosition.East,
+                }))).StatusCode);
+        var moved = await SendAsync(
+            client,
+            "controls-guest",
+            HttpMethod.Post,
+            path + "/seat",
+            """{"table":2,"seat":"North"}""");
+        Assert.Equal(HttpStatusCode.OK, moved.StatusCode);
+        Assert.Equal(
+            2,
+            JsonDocument.Parse(await moved.Content.ReadAsStringAsync())
+                .RootElement
+                .GetProperty("yourSeat")
+                .GetProperty("table")
+                .GetInt32());
+
+        foreach (var control in new[]
+                 {
+                     "/bots",
+                     "/reservations",
+                     "/invitations/rotate",
+                     "/start",
+                     "/cancel",
+                 })
+        {
+            Assert.Equal(
+                HttpStatusCode.Forbidden,
+                (await SendAsync(
+                    client,
+                    "controls-guest",
+                    HttpMethod.Post,
+                    path + control,
+                    control is "/bots" or "/reservations"
+                        ? "{}"
+                        : null)).StatusCode);
+        }
+
+        var legacyRequests = new[]
+        {
+            (HttpMethod.Get, legacyPath, null),
+            (HttpMethod.Post, legacyPath + "/join",
+                JsonSerializer.Serialize(new
+                {
+                    invitationCode = pin,
+                    table = 2,
+                    seat = PlayerPosition.West,
+                })),
+            (HttpMethod.Post, legacyPath + "/seat",
+                """{"table":1,"seat":"West"}"""),
+            (HttpMethod.Post, legacyPath + "/bots",
+                """{"table":1,"seat":"East","botProfileId":"random"}"""),
+            (HttpMethod.Post, legacyPath + "/reservations",
+                """{"table":2,"seat":"West","reservedUserId":"named"}"""),
+            (HttpMethod.Post, legacyPath + "/invitations/rotate", null),
+            (HttpMethod.Post, legacyPath + "/start", null),
+        };
+        foreach (var (method, requestPath, body) in legacyRequests)
+        {
+            var response = await SendAsync(
+                client,
+                "controls-host",
+                method,
+                requestPath,
+                body);
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        }
+
+        var legacy = await SendAsync(
+            client,
+            "legacy-host",
+            HttpMethod.Post,
+            "/api/team-matches");
+        var legacyId = JsonDocument.Parse(
+            await legacy.Content.ReadAsStringAsync()).RootElement
+            .GetProperty("lobby")
+            .GetProperty("matchId")
+            .GetString()!;
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "legacy-host",
+                HttpMethod.Post,
+                "/api/team-matches/" + legacyId + "/seat",
+                """{"table":1,"seat":"East"}""")).StatusCode);
+
+        var reserved = await SendAsync(
+            client,
+            "controls-host",
+            HttpMethod.Post,
+            path + "/reservations",
+            """{"table":2,"seat":"West","reservedUserId":"reserved-user"}""");
+        Assert.Equal(HttpStatusCode.OK, reserved.StatusCode);
+        var reservedText = await reserved.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(
+            "reserved-user",
+            reservedText,
+            StringComparison.Ordinal);
+        Assert.True(JsonDocument.Parse(reservedText).RootElement
+            .GetProperty("seats")
+            .EnumerateArray()
+            .Single(seat =>
+                seat.GetProperty("table").GetInt32() == 2
+                && seat.GetProperty("seat").GetString() == "West")
+            .GetProperty("isReserved")
+            .GetBoolean());
+
+        clock.Advance(TeamMatchLobbyService.WaitingLifetime);
+        var expired = await SendAsync(
+            client,
+            "controls-host",
+            HttpMethod.Get,
+            path);
+        Assert.Equal(HttpStatusCode.OK, expired.StatusCode);
+        Assert.Equal(
+            "Expired",
+            JsonDocument.Parse(await expired.Content.ReadAsStringAsync())
+                .RootElement
+                .GetProperty("lifecycleState")
+                .GetString());
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await SendAsync(
+                client,
+                "controls-host",
+                HttpMethod.Post,
+                path + "/seat",
+                """{"table":1,"seat":"West"}""")).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await SendAsync(
+                client,
+                "controls-host",
+                HttpMethod.Post,
+                path + "/cancel")).StatusCode);
+    }
+
+    [Fact]
+    public async Task RotationStartAndCancellationUseCoordinatedServices()
+    {
+        using var root = new ApiFactory();
+        using var factory = Configure(root);
+        using var client = factory.CreateClient();
+        var (matchId, pin, linkToken) = await CreateAsync(
+            client,
+            "lifecycle-host");
+        var path = BasePath + "/" + matchId;
+
+        var rotation = await SendAsync(
+            client,
+            "lifecycle-host",
+            HttpMethod.Post,
+            path + "/invitations/rotate");
+        Assert.Equal(HttpStatusCode.OK, rotation.StatusCode);
+        var rotated = JsonDocument.Parse(
+            await rotation.Content.ReadAsStringAsync()).RootElement;
+        var newPin = rotated.GetProperty("pin").GetString()!;
+        var newLinkToken = rotated.GetProperty("linkToken").GetString()!;
+        Assert.NotEqual(pin, newPin);
+        Assert.NotEqual(linkToken, newLinkToken);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "late",
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                JsonSerializer.Serialize(new { pin }))).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "future",
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                JsonSerializer.Serialize(new { linkToken = newLinkToken }))).StatusCode);
+
+        foreach (var (table, seat) in BotSeats())
+        {
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    "lifecycle-host",
+                    HttpMethod.Post,
+                    path + "/bots",
+                    JsonSerializer.Serialize(new
+                    {
+                        table,
+                        seat,
+                        botProfileId = "random",
+                    }))).StatusCode);
+        }
+
+        var started = await SendAsync(
+            client,
+            "lifecycle-host",
+            HttpMethod.Post,
+            path + "/start");
+        Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+        var startedText = await started.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(newPin, startedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            newLinkToken,
+            startedText,
+            StringComparison.Ordinal);
+        var startedLobby = JsonDocument.Parse(startedText).RootElement;
+        Assert.Equal(
+            "Started",
+            startedLobby.GetProperty("lifecycleState").GetString());
+        Assert.True(startedLobby.GetProperty("isStarted").GetBoolean());
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "late-started",
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                JsonSerializer.Serialize(new { pin = newPin }))).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await SendAsync(
+                client,
+                "lifecycle-host",
+                HttpMethod.Post,
+                path + "/cancel")).StatusCode);
+
+        var (cancelId, cancelPin, _) = await CreateAsync(
+            client,
+            "cancel-host");
+        var cancelPath = BasePath + "/" + cancelId;
+        var cancelled = await SendAsync(
+            client,
+            "cancel-host",
+            HttpMethod.Post,
+            cancelPath + "/cancel");
+        Assert.Equal(HttpStatusCode.OK, cancelled.StatusCode);
+        Assert.Equal(
+            "Cancelled",
+            JsonDocument.Parse(await cancelled.Content.ReadAsStringAsync())
+                .RootElement
+                .GetProperty("lifecycleState")
+                .GetString());
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "late-cancelled",
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                JsonSerializer.Serialize(new { pin = cancelPin }))).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await SendAsync(
+                client,
+                "cancel-host",
+                HttpMethod.Post,
+                cancelPath + "/bots",
+                """{"table":1,"seat":"East","botProfileId":"random"}""")).StatusCode);
+    }
+
+    [Fact]
     public async Task InvalidExpiredAndForeignInvitationsHaveOneUnavailableResponse()
     {
         using var root = new ApiFactory();
@@ -386,6 +705,31 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             .GetProperty("get")
             .GetProperty("responses");
         Assert.True(response.TryGetProperty("404", out _));
+        foreach (var action in new[]
+                 {
+                     "seat",
+                     "bots",
+                     "reservations",
+                     "invitations/rotate",
+                     "start",
+                     "cancel",
+                 })
+        {
+            var post = paths.GetProperty(
+                BasePath + "/{matchId}/" + action)
+                .GetProperty("post");
+            Assert.True(post.TryGetProperty("security", out _));
+            Assert.True(post.GetProperty("responses").TryGetProperty(
+                "429",
+                out _));
+        }
+
+        var lobby = document.GetProperty("components")
+            .GetProperty("schemas")
+            .GetProperty("TeamMatchV2LobbyResponse")
+            .GetProperty("properties");
+        Assert.True(lobby.TryGetProperty("lifecycleState", out _));
+        Assert.True(lobby.TryGetProperty("waitingDeadlineAt", out _));
     }
 
     [Fact]
@@ -459,7 +803,45 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             await MigrateAsync(builder.ConnectionString);
             using var root = new ApiFactory(
                 multiplayerConnectionString: builder.ConnectionString);
-            using var factory = Configure(root);
+            using var factory = Configure(
+                root,
+                new Dictionary<string, string?>
+                {
+                    ["Multiplayer:PostgresConnectionString"] =
+                        builder.ConnectionString,
+                })
+                .WithWebHostBuilder(web =>
+                    web.ConfigureTestServices(services =>
+                    {
+                        var postgres = builder.ConnectionString;
+                        services.RemoveAll<NpgsqlDataSource>();
+                        services.RemoveAll<ILobbyInvitationRegistry>();
+                        services.AddSingleton(
+                            _ => NpgsqlDataSource.Create(postgres));
+                        services.AddSingleton<ILobbyInvitationRegistry>(
+                            provider =>
+                            {
+                                var settings =
+                                    LobbyInvitationSettings.Create(
+                                        provider.GetRequiredService<
+                                            IOptions<
+                                                LobbyInvitationOptions>>()
+                                            .Value);
+                                return new PostgresLobbyInvitationRegistry(
+                                    provider.GetRequiredService<
+                                        NpgsqlDataSource>(),
+                                    settings,
+                                    provider.GetRequiredService<
+                                            TimeProvider>()
+                                        .GetUtcNow,
+                                    provider.GetRequiredService<
+                                        ILobbyInvitationRandom>(),
+                                    logger: provider.GetRequiredService<
+                                        Microsoft.Extensions.Logging
+                                            .ILogger<
+                                                PostgresLobbyInvitationRegistry>>());
+                            });
+                    }));
             using var client = factory.CreateClient();
             var creation = await SendAsync(
                 client,
@@ -502,6 +884,53 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                     BasePath + "/" + matchId)).StatusCode);
             Assert.IsType<PostgresLobbyInvitationRegistry>(
                 factory.Services.GetRequiredService<ILobbyInvitationRegistry>());
+            var postgresPath = BasePath + "/" + matchId;
+            var rotated = await SendAsync(
+                client,
+                "postgres-host",
+                HttpMethod.Post,
+                postgresPath + "/invitations/rotate");
+            Assert.Equal(HttpStatusCode.OK, rotated.StatusCode);
+            foreach (var (table, seat) in BotSeats(skipTable2West: true))
+            {
+                Assert.Equal(
+                    HttpStatusCode.OK,
+                    (await SendAsync(
+                        client,
+                        "postgres-host",
+                        HttpMethod.Post,
+                        postgresPath + "/bots",
+                        JsonSerializer.Serialize(new
+                        {
+                            table,
+                            seat,
+                            botProfileId = "random",
+                        }))).StatusCode);
+            }
+
+            var started = await SendAsync(
+                client,
+                "postgres-host",
+                HttpMethod.Post,
+                postgresPath + "/start");
+            Assert.Equal(HttpStatusCode.OK, started.StatusCode);
+            Assert.Equal(
+                "Started",
+                JsonDocument.Parse(await started.Content.ReadAsStringAsync())
+                    .RootElement
+                    .GetProperty("lifecycleState")
+                    .GetString());
+
+            var (cancelId, _, _) = await CreateAsync(
+                client,
+                "postgres-cancel-host");
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    "postgres-cancel-host",
+                    HttpMethod.Post,
+                    BasePath + "/" + cancelId + "/cancel")).StatusCode);
         }
         finally
         {
@@ -579,6 +1008,55 @@ public sealed class TeamMatchV2LobbyIntegrationTests
         names.SetDisplayName("host", "Host display");
         names.SetDisplayName("guest", "Guest display");
         return names;
+    }
+
+    private static async Task<(string MatchId, string Pin, string LinkToken)>
+        CreateAsync(
+            HttpClient client,
+            string host)
+    {
+        var response = await SendAsync(
+            client,
+            host,
+            HttpMethod.Post,
+            BasePath);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var document = JsonDocument.Parse(
+            await response.Content.ReadAsStringAsync()).RootElement;
+        return (
+            document.GetProperty("lobby").GetProperty("matchId").GetString()!,
+            document.GetProperty("pin").GetString()!,
+            document.GetProperty("linkToken").GetString()!);
+    }
+
+    private static IEnumerable<(int Table, PlayerPosition Seat)> BotSeats(
+        bool skipTable2West = false)
+    {
+        for (var table = 1; table <= 2; table++)
+        {
+            foreach (var seat in new[]
+                     {
+                         PlayerPosition.South,
+                         PlayerPosition.East,
+                         PlayerPosition.North,
+                         PlayerPosition.West,
+                     })
+            {
+                if (table == 1 && seat == PlayerPosition.South)
+                {
+                    continue;
+                }
+
+                if (skipTable2West
+                    && table == 2
+                    && seat == PlayerPosition.West)
+                {
+                    continue;
+                }
+
+                yield return (table, seat);
+            }
+        }
     }
 
     private static async Task CreateDatabaseAsync(
