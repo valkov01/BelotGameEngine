@@ -976,6 +976,7 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             this.ExpireWaiting(match);
+            RefreshLifecycleCompletion(match);
             return new TeamMatchV2LobbySnapshot(
                 View(match, callerUserId),
                 match.LifecycleState,

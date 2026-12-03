@@ -402,6 +402,52 @@ internal sealed partial class TeamMatchLobbyService
         return this.ListInvitations(userId, includeRegistryManaged: true);
     }
 
+    internal TeamMatchHostResult ListRegistryManagedV2Invitations(
+        string userId)
+    {
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return new TeamMatchHostResult(
+                TeamMatchLobbyStatus.Forbidden);
+        }
+
+        lock (this.gate)
+        {
+            var invitations = this.rooms.Values
+                .Where(room =>
+                    room.RegistryManaged
+                    && room.LifecycleVersion
+                        == TeamMatchLobbyLifecycleVersion.V2)
+                .SelectMany(room =>
+                {
+                    this.ExpireWaiting(room);
+                    RefreshLifecycleCompletion(room);
+                    var prestart = room.LifecycleState
+                            == TeamMatchLobbyLifecycleState.Waiting
+                        && room.Game is null
+                        ? room.PreStartInvitations.Values
+                        : Enumerable.Empty<
+                            TeamMatchReplacementInvitationInternal>();
+                    var live = IsActiveRegistryManagedLiveMatch(room)
+                        ? room.ReplacementInvitations.Values
+                        : Enumerable.Empty<
+                            TeamMatchReplacementInvitationInternal>();
+                    return prestart.Concat(live)
+                        .Where(invitation =>
+                            string.Equals(
+                                invitation.UserId,
+                                userId,
+                                StringComparison.Ordinal))
+                        .Select(invitation =>
+                            PublicInvite(room, invitation));
+                })
+                .ToArray();
+            return new TeamMatchHostResult(
+                TeamMatchLobbyStatus.Success,
+                Invitations: invitations);
+        }
+    }
+
     internal TeamMatchHostResult ListLegacyInvitations(string userId)
     {
         return this.ListInvitations(userId, includeRegistryManaged: false);

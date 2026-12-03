@@ -123,6 +123,9 @@ public sealed record CreateTeamMatchV2Response(
     public override string ToString() => nameof(CreateTeamMatchV2Response);
 }
 
+/// <summary>Result of resuming Team Match bot automation.</summary>
+public sealed record TeamMatchV2BotResumeResponse(bool Resumed);
+
 /// <summary>Exactly one Team Match invitation credential, sent only in a request body.</summary>
 public sealed record TeamMatchV2InvitationRequest(string? Pin, string? LinkToken)
 {
@@ -277,6 +280,82 @@ internal static class TeamMatchV2LobbyEndpoints
             .Produces<TeamMatchV2LobbyResponse>()
             .Produces(401).Produces(403).Produces(404).Produces(409)
             .Produces(429);
+        group.MapGet("/invitations", ListInvitationsAsync)
+            .WithSummary("List private Team Match V2 invitations for the caller")
+            .Produces<IReadOnlyList<TeamMatchReplacementInvitationDto>>()
+            .Produces(401).Produces(403);
+        group.MapPost(
+                "/{matchId}/invitations/{invitationId}/accept",
+                AcceptInvitationAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Accept an exact-recipient Team Match V2 invitation")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(401).Produces(403).Produces(404).Produces(409)
+            .Produces(429);
+        group.MapGet("/{matchId}/notices", GetNoticesAsync)
+            .WithSummary("Get private Team Match removal notices")
+            .Produces<IReadOnlyList<TeamMatchRemovalNoticeDto>>()
+            .Produces(401).Produces(403).Produces(404);
+        group.MapGet("/{matchId}/organizer", GetOrganizerAsync)
+            .WithSummary("Get the organizer's public Team Match overview")
+            .Produces<TeamMatchOrganizerOverviewDto>()
+            .Produces(401).Produces(403).Produces(404).Produces(409);
+        group.MapGet("/{matchId}/results", GetResultsAsync)
+            .WithSummary("Get server-approved Team Match results for a member")
+            .Produces<TeamMatchResultsView>()
+            .Produces(401).Produces(403).Produces(404).Produces(409);
+        group.MapPost("/{matchId}/reports", ReportInactiveAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Report an inactive Team Match participant")
+            .Produces<TeamMatchReportDto>(202)
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapPost("/{matchId}/organizer/kick", KickAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Remove a live Team Match participant (host only)")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapPost(
+                "/{matchId}/organizer/invite-replacement",
+                InviteReplacementAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Invite a named live replacement (host only)")
+            .Produces<TeamMatchReplacementInvitationDto>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapPost(
+                "/{matchId}/organizer/assign-replacement-bot",
+                AssignReplacementBotAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Assign a bot to a vacant live seat (host only)")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapGet("/{matchId}/game", GetGameAsync)
+            .WithSummary("Get a private Team Match V2 seat snapshot")
+            .Produces<TeamMatchGameSnapshotDto>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409);
+        group.MapPost("/{matchId}/game/actions", SubmitActionAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Submit a revision-checked Team Match V2 action")
+            .Produces<TeamMatchGameSnapshotDto>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
+        group.MapPost("/{matchId}/game/bots/resume", ResumeBotsAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(
+                MultiplayerV2RateKind.Mutate))
+            .WithSummary("Resume Team Match V2 bot automation")
+            .Produces<TeamMatchV2BotResumeResponse>()
+            .Produces(400).Produces(401).Produces(403).Produces(404)
+            .Produces(409).Produces(429);
     }
 
     private static async Task<IResult> CreateAsync(
@@ -629,6 +708,342 @@ internal static class TeamMatchV2LobbyEndpoints
                 "Unexpected Team Match cancellation result."),
         };
     }
+
+    private static IResult ListInvitationsAsync(
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms) =>
+        HostResult(
+            rooms.ListRegistryManagedV2Invitations(UserId(caller)),
+            result => Results.Ok(result.Invitations));
+
+    private static async Task<IResult> AcceptInvitationAsync(
+        string matchId,
+        string invitationId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        TeamMatchCoordinatedNamedInvitationService invitations,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var target = RequireRegistryManagedV2(matchId, rooms);
+        if (target is not null)
+        {
+            return target;
+        }
+
+        var result = await invitations.AcceptAsync(
+            matchId,
+            UserId(caller),
+            invitationId,
+            cancellationToken);
+        if (result.Status != TeamMatchLobbyStatus.Success)
+        {
+            return HostError(result);
+        }
+
+        return await ProjectHostLobbyAsync(
+            matchId,
+            caller,
+            rooms,
+            names,
+            cancellationToken);
+    }
+
+    private static IResult GetNoticesAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var target = RequireRegistryManagedV2(matchId, rooms);
+        return target ?? HostResult(
+            rooms.GetRemovalNotices(matchId, UserId(caller)),
+            result => Results.Ok(result.Notices));
+    }
+
+    private static async Task<IResult> GetOrganizerAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        if (target is not null)
+        {
+            return target;
+        }
+
+        var result = rooms.GetOrganizerOverview(
+            matchId,
+            UserId(caller));
+        if (result.Status != TeamMatchLobbyStatus.Success)
+        {
+            return HostError(result);
+        }
+
+        var owners = rooms.GetMemberOwnerIds(
+            matchId,
+            UserId(caller));
+        var displayNames = owners is { Count: > 0 }
+            ? await names.ResolveAsync(
+                owners.Values.Distinct(StringComparer.Ordinal).ToArray(),
+                cancellationToken)
+            : new Dictionary<string, string?>(
+                StringComparer.Ordinal);
+        var overview = result.Overview!;
+        return Results.Ok(overview with
+        {
+            Tables = overview.Tables.Select(table =>
+                table with
+                {
+                    Seats = table.Seats.Select(seat =>
+                        owners is not null
+                        && owners.TryGetValue(
+                            (seat.Table, seat.Seat),
+                            out var ownerId)
+                        && displayNames.TryGetValue(
+                            ownerId,
+                            out var displayName)
+                            ? seat with
+                            {
+                                DisplayName = displayName,
+                            }
+                            : seat).ToArray(),
+                }).ToArray(),
+        });
+    }
+
+    private static IResult GetResultsAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        return target ?? HostResult(
+            rooms.GetMemberResults(matchId, UserId(caller)),
+            result => Results.Ok(result.Results));
+    }
+
+    private static IResult ReportInactiveAsync(
+        string matchId,
+        TeamMatchInactivityReportRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        return target ?? HostResult(
+            rooms.ReportInactive(
+                matchId,
+                UserId(caller),
+                request),
+            result => Results.Accepted(
+                $"/api/team-matches/v2/{matchId}/organizer",
+                result.Report));
+    }
+
+    private static async Task<IResult> KickAsync(
+        string matchId,
+        KickTeamMatchPlayerRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        if (target is not null)
+        {
+            return target;
+        }
+
+        var result = rooms.KickRegistryManagedLive(
+            matchId,
+            UserId(caller),
+            request);
+        return result.Status == TeamMatchLobbyStatus.Success
+            ? await ProjectHostLobbyAsync(
+                matchId,
+                caller,
+                rooms,
+                names,
+                cancellationToken)
+            : HostError(result);
+    }
+
+    private static IResult InviteReplacementAsync(
+        string matchId,
+        InviteTeamMatchReplacementRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        return target ?? HostResult(
+            rooms.InviteRegistryManagedLiveReplacement(
+                matchId,
+                UserId(caller),
+                request),
+            result => Results.Ok(result.Invitation));
+    }
+
+    private static async Task<IResult> AssignReplacementBotAsync(
+        string matchId,
+        AssignTeamMatchReplacementBotRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        if (target is not null)
+        {
+            return target;
+        }
+
+        var result = rooms.AssignRegistryManagedLiveReplacementBot(
+            matchId,
+            UserId(caller),
+            request);
+        return result.Status == TeamMatchLobbyStatus.Success
+            ? await ProjectHostLobbyAsync(
+                matchId,
+                caller,
+                rooms,
+                names,
+                cancellationToken)
+            : HostError(result);
+    }
+
+    private static IResult GetGameAsync(
+        string matchId,
+        int? afterSequence,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        return target ?? HostResult(
+            rooms.GetPrivateGame(
+                matchId,
+                UserId(caller),
+                afterSequence),
+            result => Results.Ok(result.Game));
+    }
+
+    private static IResult SubmitActionAsync(
+        string matchId,
+        TeamMatchHumanActionRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        return target ?? HostResult(
+            rooms.SubmitHumanAction(
+                matchId,
+                UserId(caller),
+                request),
+            result => Results.Ok(result.Game));
+    }
+
+    private static IResult ResumeBotsAsync(
+        string matchId,
+        ResumeTeamMatchBotsRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var target = RequireRegistryManagedMember(
+            matchId,
+            caller,
+            rooms);
+        return target ?? HostResult(
+            rooms.ResumeAssignedBots(
+                matchId,
+                UserId(caller),
+                request?.Table ?? 0),
+            _ => Results.Ok(
+                new TeamMatchV2BotResumeResponse(true)));
+    }
+
+    private static IResult HostResult(
+        TeamMatchHostResult result,
+        Func<TeamMatchHostResult, IResult> success) =>
+        result.Status == TeamMatchLobbyStatus.Success
+            ? success(result)
+            : HostError(result);
+
+    private static IResult HostError(
+        TeamMatchHostResult result) =>
+        result.Status switch
+        {
+            TeamMatchLobbyStatus.Invalid =>
+                Results.BadRequest(new ApiError(
+                    result.Error ?? "Invalid Team Match request.")),
+            TeamMatchLobbyStatus.Forbidden => Results.Forbid(),
+            TeamMatchLobbyStatus.NotFound =>
+                Results.NotFound(new ApiError(
+                    "Team Match not found.")),
+            TeamMatchLobbyStatus.Conflict =>
+                Results.Conflict(new ApiError(
+                    result.Error ?? "The Team Match state changed.")),
+            _ => throw new InvalidOperationException(
+                "Unexpected Team Match host result."),
+        };
+
+    private static async Task<IResult> ProjectHostLobbyAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var snapshot = GetSnapshot(matchId, caller, rooms);
+        return snapshot is null
+            ? Results.NotFound(new ApiError("Team Match not found."))
+            : Results.Ok(await ProjectAsync(
+                snapshot,
+                caller,
+                rooms,
+                names,
+                cancellationToken));
+    }
+
+    private static IResult? RequireRegistryManagedV2(
+        string matchId,
+        TeamMatchLobbyService rooms) =>
+        rooms.IsRegistryManaged(matchId)
+            ? null
+            : Results.NotFound(new ApiError(
+                "Team Match not found."));
+
+    private static IResult? RequireRegistryManagedMember(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms) =>
+        RequireRegistryManagedV2(matchId, rooms)
+        ?? (GetSnapshot(matchId, caller, rooms) is null
+            ? Results.NotFound(new ApiError("Team Match not found."))
+            : null);
 
     private static async Task<IResult> MutationAsync(
         string matchId,

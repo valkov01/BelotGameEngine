@@ -61,7 +61,7 @@ internal static class TeamMatchLobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var bypass = RegistryManagedBypass(matchId, caller, rooms);
+        var bypass = RegistryManagedBypass(matchId, rooms);
         return bypass
             ?? await Render(
                 rooms.Get(matchId, UserId(caller)),
@@ -79,7 +79,7 @@ internal static class TeamMatchLobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var bypass = RegistryManagedBypass(matchId, caller, rooms);
+        var bypass = RegistryManagedBypass(matchId, rooms);
         return bypass
             ?? await Render(
                 rooms.Join(matchId, UserId(caller), request),
@@ -97,7 +97,7 @@ internal static class TeamMatchLobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var bypass = RegistryManagedBypass(matchId, caller, rooms);
+        var bypass = RegistryManagedBypass(matchId, rooms);
         return bypass
             ?? await Render(
                 rooms.Move(matchId, UserId(caller), request),
@@ -115,7 +115,7 @@ internal static class TeamMatchLobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var bypass = RegistryManagedBypass(matchId, caller, rooms);
+        var bypass = RegistryManagedBypass(matchId, rooms);
         return bypass
             ?? await Render(
                 rooms.SetBot(matchId, UserId(caller), request),
@@ -133,7 +133,7 @@ internal static class TeamMatchLobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var bypass = RegistryManagedBypass(matchId, caller, rooms);
+        var bypass = RegistryManagedBypass(matchId, rooms);
         return bypass
             ?? await Render(
                 rooms.Reserve(
@@ -153,7 +153,7 @@ internal static class TeamMatchLobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var bypass = RegistryManagedBypass(matchId, caller, rooms);
+        var bypass = RegistryManagedBypass(matchId, rooms);
         if (bypass is not null)
         {
             return bypass;
@@ -177,7 +177,7 @@ internal static class TeamMatchLobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var bypass = RegistryManagedBypass(matchId, caller, rooms);
+        var bypass = RegistryManagedBypass(matchId, rooms);
         return bypass
             ?? await Render(
                 rooms.Start(matchId, UserId(caller)),
@@ -189,22 +189,11 @@ internal static class TeamMatchLobbyEndpoints
 
     private static IResult? RegistryManagedBypass(
         string matchId,
-        ClaimsPrincipal caller,
         TeamMatchLobbyService rooms)
-    {
-        if (!rooms.IsRegistryManaged(matchId))
-        {
-            return null;
-        }
-
-        return rooms.GetRegistryManagedV2(
-                    matchId,
-                    UserId(caller)).Status
-                == TeamMatchLobbyStatus.Success
+        => rooms.IsRegistryManaged(matchId)
             ? Results.Conflict(new ApiError(
                 "Use the Team Match V2 lobby controls for this match."))
             : null;
-    }
 
     private static async Task<IResult> Render(
         TeamMatchLobbyResult result,

@@ -34,6 +34,14 @@ public sealed class TeamMatchV2LobbyIntegrationTests
         var hidden = await disabledClient.PostAsync(BasePath, null);
         Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
         Assert.Equal("no-store", hidden.Headers.CacheControl!.ToString());
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await disabledClient.GetAsync(
+                BasePath + "/invitations")).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await disabledClient.GetAsync(
+                BasePath + "/missing/game")).StatusCode);
 
         using var root = new ApiFactory();
         using var enabled = Configure(root);
@@ -414,6 +422,36 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         }
 
+        var legacyHostRequests = new[]
+        {
+            (HttpMethod.Get, legacyPath + "/notices", null),
+            (HttpMethod.Get, legacyPath + "/organizer", null),
+            (HttpMethod.Get, legacyPath + "/results", null),
+            (HttpMethod.Get, legacyPath + "/game", null),
+            (HttpMethod.Post, legacyPath + "/invitations/id/accept", null),
+            (HttpMethod.Post, legacyPath + "/reports", "{}"),
+            (HttpMethod.Post, legacyPath + "/organizer/kick", "{}"),
+            (HttpMethod.Post,
+                legacyPath + "/organizer/invite-replacement",
+                "{}"),
+            (HttpMethod.Post,
+                legacyPath + "/organizer/assign-replacement-bot",
+                "{}"),
+            (HttpMethod.Post, legacyPath + "/game/actions", "{}"),
+            (HttpMethod.Post, legacyPath + "/game/bots/resume", "{}"),
+        };
+        foreach (var (method, requestPath, body) in legacyHostRequests)
+        {
+            Assert.Equal(
+                HttpStatusCode.Conflict,
+                (await SendAsync(
+                    client,
+                    "outsider",
+                    method,
+                    requestPath,
+                    body)).StatusCode);
+        }
+
         var legacy = await SendAsync(
             client,
             "legacy-host",
@@ -609,6 +647,365 @@ public sealed class TeamMatchV2LobbyIntegrationTests
     }
 
     [Fact]
+    public async Task NamedInvitationsAndLiveReplacementStayPrivateAndAtomic()
+    {
+        using var root = new ApiFactory();
+        using var factory = Configure(root);
+        using var client = factory.CreateClient();
+        var (matchId, _, _) = await CreateAsync(
+            client,
+            "replacement-host");
+        var path = BasePath + "/" + matchId;
+
+        var reservation = await SendAsync(
+            client,
+            "replacement-host",
+            HttpMethod.Post,
+            path + "/reservations",
+            """{"table":1,"seat":"East","reservedUserId":"named-player"}""");
+        Assert.Equal(HttpStatusCode.OK, reservation.StatusCode);
+        var reservationText = await reservation.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(
+            "named-player",
+            reservationText,
+            StringComparison.Ordinal);
+
+        var inbox = await SendAsync(
+            client,
+            "named-player",
+            HttpMethod.Get,
+            BasePath + "/invitations");
+        Assert.Equal(HttpStatusCode.OK, inbox.StatusCode);
+        var invitation = Assert.Single(JsonDocument.Parse(
+            await inbox.Content.ReadAsStringAsync()).RootElement
+            .EnumerateArray());
+        var invitationId = invitation.GetProperty("invitationId")
+            .GetString()!;
+        Assert.DoesNotContain(
+            "userId",
+            invitation.GetRawText(),
+            StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(
+            HttpStatusCode.Forbidden,
+            (await SendAsync(
+                client,
+                "wrong-recipient",
+                HttpMethod.Post,
+                path + "/invitations/" + invitationId + "/accept")).StatusCode);
+        var accepted = await SendAsync(
+            client,
+            "named-player",
+            HttpMethod.Post,
+            path + "/invitations/" + invitationId + "/accept");
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+        Assert.Equal(
+            "East",
+            JsonDocument.Parse(await accepted.Content.ReadAsStringAsync())
+                .RootElement
+                .GetProperty("yourSeat")
+                .GetProperty("seat")
+                .GetString());
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await SendAsync(
+                client,
+                "named-player",
+                HttpMethod.Post,
+                path + "/invitations/" + invitationId + "/accept")).StatusCode);
+
+        await FillBotsAsync(
+            client,
+            "replacement-host",
+            path,
+            (1, PlayerPosition.South),
+            (1, PlayerPosition.East));
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "replacement-host",
+                HttpMethod.Post,
+                path + "/start")).StatusCode);
+        var original = await SendAsync(
+            client,
+            "named-player",
+            HttpMethod.Get,
+            path + "/game");
+        Assert.Equal(HttpStatusCode.OK, original.StatusCode);
+        var originalGame = JsonDocument.Parse(
+            await original.Content.ReadAsStringAsync()).RootElement;
+        var originalHand = originalGame.GetProperty("state")
+            .GetProperty("hand")
+            .GetRawText();
+        Assert.Equal(
+            HttpStatusCode.Accepted,
+            (await SendAsync(
+                client,
+                "replacement-host",
+                HttpMethod.Post,
+                path + "/reports",
+                """{"table":1,"seat":"East","reason":"temporary disconnect"}""")).StatusCode);
+        var organizer = await SendAsync(
+            client,
+            "replacement-host",
+            HttpMethod.Get,
+            path + "/organizer");
+        Assert.Equal(HttpStatusCode.OK, organizer.StatusCode);
+        var organizerText = await organizer.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(
+            "\"hand\"",
+            organizerText,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Single(JsonDocument.Parse(organizerText).RootElement
+            .GetProperty("reports")
+            .EnumerateArray());
+        Assert.Equal(
+            HttpStatusCode.Forbidden,
+            (await SendAsync(
+                client,
+                "named-player",
+                HttpMethod.Get,
+                path + "/organizer")).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "outsider",
+                HttpMethod.Get,
+                path + "/game")).StatusCode);
+
+        var hostGame = JsonDocument.Parse(
+            await (await SendAsync(
+                client,
+                "replacement-host",
+                HttpMethod.Get,
+                path + "/game")).Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "replacement-host",
+                HttpMethod.Post,
+                path + "/game/actions",
+                JsonSerializer.Serialize(new
+                {
+                    expectedTableRevision = hostGame
+                        .GetProperty("revision")
+                        .GetInt64(),
+                    commandId = "v2-host-action",
+                    action = new
+                    {
+                        bid = "Pass",
+                    },
+                }))).StatusCode);
+
+        var kicked = await SendAsync(
+            client,
+            "replacement-host",
+            HttpMethod.Post,
+            path + "/organizer/kick",
+            """{"table":1,"seat":"East"}""");
+        Assert.Equal(HttpStatusCode.OK, kicked.StatusCode);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "named-player",
+                HttpMethod.Get,
+                path + "/game")).StatusCode);
+        var notice = await SendAsync(
+            client,
+            "named-player",
+            HttpMethod.Get,
+            path + "/notices");
+        Assert.Equal(HttpStatusCode.OK, notice.StatusCode);
+        Assert.Single(JsonDocument.Parse(
+            await notice.Content.ReadAsStringAsync()).RootElement
+            .EnumerateArray());
+
+        var liveInvite = await SendAsync(
+            client,
+            "replacement-host",
+            HttpMethod.Post,
+            path + "/organizer/invite-replacement",
+            """{"table":1,"seat":"East","userId":"replacement-player"}""");
+        Assert.Equal(HttpStatusCode.OK, liveInvite.StatusCode);
+        var liveInvitation = JsonDocument.Parse(
+            await liveInvite.Content.ReadAsStringAsync()).RootElement;
+        var liveInvitationId = liveInvitation.GetProperty("invitationId")
+            .GetString()!;
+        Assert.DoesNotContain(
+            "replacement-player",
+            liveInvitation.GetRawText(),
+            StringComparison.Ordinal);
+        Assert.Equal(
+            HttpStatusCode.Forbidden,
+            (await SendAsync(
+                client,
+                "outsider",
+                HttpMethod.Post,
+                path + "/invitations/"
+                    + liveInvitationId
+                    + "/accept")).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "replacement-player",
+                HttpMethod.Post,
+                path + "/invitations/"
+                    + liveInvitationId
+                    + "/accept")).StatusCode);
+        var replacementGame = await SendAsync(
+            client,
+            "replacement-player",
+            HttpMethod.Get,
+            path + "/game");
+        Assert.Equal(HttpStatusCode.OK, replacementGame.StatusCode);
+        Assert.Equal(
+            originalHand,
+            JsonDocument.Parse(await replacementGame.Content.ReadAsStringAsync())
+                .RootElement
+                .GetProperty("state")
+                .GetProperty("hand")
+                .GetRawText());
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await SendAsync(
+                client,
+                "replacement-player",
+                HttpMethod.Post,
+                path + "/invitations/"
+                    + liveInvitationId
+                    + "/accept")).StatusCode);
+
+        var botReplacement = await SendAsync(
+            client,
+            "replacement-host",
+            HttpMethod.Post,
+            path + "/organizer/invite-replacement",
+            """{"table":2,"seat":"East","userId":"bot-replacement"}""");
+        Assert.Equal(HttpStatusCode.OK, botReplacement.StatusCode);
+        var botInvitationId = JsonDocument.Parse(
+            await botReplacement.Content.ReadAsStringAsync()).RootElement
+            .GetProperty("invitationId")
+            .GetString()!;
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "bot-replacement",
+                HttpMethod.Post,
+                path + "/invitations/" + botInvitationId + "/accept")).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "bot-replacement",
+                HttpMethod.Get,
+                path + "/game")).StatusCode);
+
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "replacement-host",
+                HttpMethod.Post,
+                path + "/organizer/kick",
+                """{"table":1,"seat":"East"}""")).StatusCode);
+        var botAssignment = await SendAsync(
+            client,
+            "replacement-host",
+            HttpMethod.Post,
+            path + "/organizer/assign-replacement-bot",
+            """{"table":1,"seat":"East","botProfileId":"skilled"}""");
+        Assert.Equal(HttpStatusCode.OK, botAssignment.StatusCode);
+        var botAssigned = JsonDocument.Parse(
+            await botAssignment.Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal(
+            "skilled",
+            botAssigned.GetProperty("seats")
+                .EnumerateArray()
+                .Single(seat =>
+                    seat.GetProperty("table").GetInt32() == 1
+                    && seat.GetProperty("seat").GetString() == "East")
+                .GetProperty("botProfileId")
+                .GetString());
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "replacement-host",
+                HttpMethod.Post,
+                path + "/game/bots/resume",
+                """{"table":1}""")).StatusCode);
+    }
+
+    [Fact]
+    public async Task CompletedV2MatchRefreshesLobbyLifecycleAndMemberResults()
+    {
+        using var root = new ApiFactory();
+        using var factory = Configure(root);
+        using var client = factory.CreateClient();
+        var (matchId, _, _) = await CreateAsync(
+            client,
+            "results-host");
+        var path = BasePath + "/" + matchId;
+        await FillBotsAsync(
+            client,
+            "results-host",
+            path,
+            (1, PlayerPosition.South));
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await SendAsync(
+                client,
+                "results-host",
+                HttpMethod.Post,
+                path + "/start")).StatusCode);
+
+        var rooms = factory.Services
+            .GetRequiredService<TeamMatchLobbyService>();
+        await FinishV2MatchAsync(
+            rooms,
+            matchId,
+            "results-host");
+
+        var lobby = await SendAsync(
+            client,
+            "results-host",
+            HttpMethod.Get,
+            path);
+        Assert.Equal(HttpStatusCode.OK, lobby.StatusCode);
+        var lobbyJson = JsonDocument.Parse(
+            await lobby.Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal(
+            "Completed",
+            lobbyJson.GetProperty("lifecycleState").GetString());
+        Assert.True(lobbyJson.GetProperty("isStarted").GetBoolean());
+
+        var results = await SendAsync(
+            client,
+            "results-host",
+            HttpMethod.Get,
+            path + "/results");
+        Assert.Equal(HttpStatusCode.OK, results.StatusCode);
+        var resultsJson = JsonDocument.Parse(
+            await results.Content.ReadAsStringAsync()).RootElement;
+        Assert.True(resultsJson.GetProperty(
+            "team1TotalPoints").ValueKind
+            is not JsonValueKind.Null);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "outsider",
+                HttpMethod.Get,
+                path + "/results")).StatusCode);
+    }
+
+    [Fact]
     public async Task InvalidExpiredAndForeignInvitationsHaveOneUnavailableResponse()
     {
         using var root = new ApiFactory();
@@ -730,6 +1127,36 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             .GetProperty("properties");
         Assert.True(lobby.TryGetProperty("lifecycleState", out _));
         Assert.True(lobby.TryGetProperty("waitingDeadlineAt", out _));
+        foreach (var path in new[]
+                 {
+                     BasePath + "/invitations",
+                     BasePath
+                         + "/{matchId}/invitations/{invitationId}/accept",
+                     BasePath + "/{matchId}/notices",
+                     BasePath + "/{matchId}/organizer",
+                     BasePath + "/{matchId}/results",
+                     BasePath + "/{matchId}/reports",
+                     BasePath + "/{matchId}/organizer/kick",
+                     BasePath + "/{matchId}/organizer/invite-replacement",
+                     BasePath
+                         + "/{matchId}/organizer/assign-replacement-bot",
+                     BasePath + "/{matchId}/game",
+                     BasePath + "/{matchId}/game/actions",
+                     BasePath + "/{matchId}/game/bots/resume",
+                 })
+        {
+            var operation = paths.GetProperty(path)
+                .EnumerateObject()
+                .Single();
+            Assert.True(operation.Value.TryGetProperty(
+                "security",
+                out _));
+            if (operation.NameEquals("post"))
+            {
+                Assert.True(operation.Value.GetProperty("responses")
+                    .TryGetProperty("429", out _));
+            }
+        }
     }
 
     [Fact]
@@ -885,13 +1312,48 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             Assert.IsType<PostgresLobbyInvitationRegistry>(
                 factory.Services.GetRequiredService<ILobbyInvitationRegistry>());
             var postgresPath = BasePath + "/" + matchId;
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    "postgres-host",
+                    HttpMethod.Post,
+                    postgresPath + "/reservations",
+                    """{"table":1,"seat":"East","reservedUserId":"postgres-named"}""")).StatusCode);
+            var namedInbox = await SendAsync(
+                client,
+                "postgres-named",
+                HttpMethod.Get,
+                BasePath + "/invitations");
+            Assert.Equal(HttpStatusCode.OK, namedInbox.StatusCode);
+            var namedInvitationId = Assert.Single(
+                JsonDocument.Parse(
+                    await namedInbox.Content.ReadAsStringAsync()).RootElement
+                    .EnumerateArray())
+                .GetProperty("invitationId")
+                .GetString()!;
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    "postgres-named",
+                    HttpMethod.Post,
+                    postgresPath
+                        + "/invitations/"
+                        + namedInvitationId
+                        + "/accept")).StatusCode);
             var rotated = await SendAsync(
                 client,
                 "postgres-host",
                 HttpMethod.Post,
                 postgresPath + "/invitations/rotate");
             Assert.Equal(HttpStatusCode.OK, rotated.StatusCode);
-            foreach (var (table, seat) in BotSeats(skipTable2West: true))
+            foreach (var (table, seat) in BotSeats()
+                         .Where(address =>
+                             address
+                                 != (1, PlayerPosition.East)
+                             && address
+                                 != (2, PlayerPosition.West)))
             {
                 Assert.Equal(
                     HttpStatusCode.OK,
@@ -1029,8 +1491,106 @@ public sealed class TeamMatchV2LobbyIntegrationTests
             document.GetProperty("linkToken").GetString()!);
     }
 
-    private static IEnumerable<(int Table, PlayerPosition Seat)> BotSeats(
-        bool skipTable2West = false)
+    private static async Task FillBotsAsync(
+        HttpClient client,
+        string host,
+        string path,
+        params (int Table, PlayerPosition Seat)[] humanSeats)
+    {
+        foreach (var (table, seat) in BotSeats())
+        {
+            if (humanSeats.Contains((table, seat)))
+            {
+                continue;
+            }
+
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    host,
+                    HttpMethod.Post,
+                    path + "/bots",
+                    JsonSerializer.Serialize(new
+                    {
+                        table,
+                        seat,
+                        botProfileId = "random",
+                    }))).StatusCode);
+        }
+    }
+
+    private static async Task FinishV2MatchAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        string host)
+    {
+        for (var step = 0; step < 20000; step++)
+        {
+            var coordinator = rooms.GetCoordinatorForAudit(matchId);
+            if (coordinator?.IsFinished == true)
+            {
+                rooms.GetLifecycleStateForAudit(matchId);
+                return;
+            }
+
+            var bot = rooms.TryAcquireBotDecision();
+            if (bot is not null)
+            {
+                Assert.Equal(
+                    TeamMatchBotCommitResult.Accepted,
+                    rooms.TryCommitBotDecision(
+                        bot,
+                        bot.Player.Decide(bot.View)));
+                continue;
+            }
+
+            var snapshot = rooms.GetPrivateGame(
+                matchId,
+                host).Game;
+            if (snapshot is not null
+                && !snapshot.State.IsFinished
+                && string.Equals(
+                    snapshot.State.ToMove,
+                    snapshot.YourSeat.ToString(),
+                    StringComparison.Ordinal))
+            {
+                var action = snapshot.State.Decision switch
+                {
+                    "Bid" => new GameActionRequest
+                    {
+                        Bid = snapshot.State.AvailableBids[0],
+                    },
+                    "Announce" => new GameActionRequest
+                    {
+                        Announces = Array.Empty<AnnounceRequest>(),
+                    },
+                    "PlayCard" => new GameActionRequest
+                    {
+                        Card = snapshot.State.PlayableCards[0],
+                    },
+                    _ => throw new InvalidOperationException(
+                        "Unexpected Team Match decision."),
+                };
+                Assert.Equal(
+                    TeamMatchLobbyStatus.Success,
+                    rooms.SubmitHumanAction(
+                        matchId,
+                        host,
+                        new TeamMatchHumanActionRequest(
+                            snapshot.Revision,
+                            Guid.NewGuid().ToString("N"),
+                            action)).Status);
+                continue;
+            }
+
+            await Task.Delay(5);
+        }
+
+        Assert.Fail("The Team Match did not finish.");
+    }
+
+    private static IEnumerable<(int Table, PlayerPosition Seat)> BotSeats()
     {
         for (var table = 1; table <= 2; table++)
         {
@@ -1043,13 +1603,6 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                      })
             {
                 if (table == 1 && seat == PlayerPosition.South)
-                {
-                    continue;
-                }
-
-                if (skipTable2West
-                    && table == 2
-                    && seat == PlayerPosition.West)
                 {
                     continue;
                 }

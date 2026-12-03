@@ -660,6 +660,213 @@
         }
       }
     },
+    "/api/team-matches/v2/invitations": {
+      "get": {
+        "operationId": "listTeamMatchV2Invitations",
+        "summary": "List private named Team Match invitations",
+        "description": "Returns only invitations whose exact authenticated recipient is the caller. Recipients need not yet be lobby members.",
+        "security": [{ "BearerAuth": [] }],
+        "responses": {
+          "200": { "description": "Private named invitations.", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/TeamMatchV2ReplacementInvitationResponse" } } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/invitations/{invitationId}/accept": {
+      "post": {
+        "operationId": "acceptTeamMatchV2Invitation",
+        "summary": "Accept an exact-recipient Team Match invitation",
+        "description": "Coordinated prestart acceptance validates the active registry invitation; live acceptance transfers the fixed controller atomically.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "invitationId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Accepted lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Registry-managed V2 match not found or prestart admission unavailable." },
+          "409": { "description": "Invitation consumed, stale or seat unavailable." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/notices": {
+      "get": {
+        "operationId": "getTeamMatchV2RemovalNotices",
+        "summary": "Get private removal notices",
+        "description": "A removed participant can read only its own notices after lobby membership is revoked.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Private notices.", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object" } } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Registry-managed V2 match not found." }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/organizer": {
+      "get": {
+        "operationId": "getTeamMatchV2OrganizerOverview",
+        "summary": "Get public organizer overview",
+        "description": "Host only. Includes table progress, public state, approved results and inactivity reports; never private hands.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Public organizer overview.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "Match has not started." }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/results": {
+      "get": {
+        "operationId": "getTeamMatchV2Results",
+        "summary": "Get member-visible Team Match results",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Server-approved compared results.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "Match has not started." }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/reports": {
+      "post": {
+        "operationId": "reportTeamMatchV2Inactivity",
+        "summary": "Report another human participant as inactive",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2InactivityReportRequest" } } } },
+        "responses": {
+          "202": { "description": "Private report stored for the organizer." },
+          "400": { "description": "Invalid report." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "Target or report timing is invalid." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/organizer/kick": {
+      "post": {
+        "operationId": "kickTeamMatchV2Player",
+        "summary": "Remove a human controller from a live fixed seat",
+        "description": "Host only. Revokes private access and pauses the table atomically without creating a bot.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2FixedSeatRequest" } } } },
+        "responses": {
+          "200": { "description": "Safe lobby after revocation.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "400": { "description": "Invalid fixed seat." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "Live replacement is unavailable or the seat cannot be kicked." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/organizer/invite-replacement": {
+      "post": {
+        "operationId": "inviteTeamMatchV2Replacement",
+        "summary": "Invite a named live replacement",
+        "description": "Host only. The target account ID is accepted in the private host request and is never returned in responses.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2ReplacementInvitationRequest" } } } },
+        "responses": {
+          "200": { "description": "Private named invitation.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2ReplacementInvitationResponse" } } } },
+          "400": { "description": "Invalid seat or target account." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "Live replacement is unavailable or the seat is occupied." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/organizer/assign-replacement-bot": {
+      "post": {
+        "operationId": "assignTeamMatchV2ReplacementBot",
+        "summary": "Assign a bot to a vacant live fixed seat",
+        "description": "Host only. Atomically replaces an unaccepted named replacement reservation with a bot.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2ReplacementBotRequest" } } } },
+        "responses": {
+          "200": { "description": "Safe lobby after bot assignment.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "400": { "description": "Invalid seat or bot profile." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "A human occupies the seat or live replacement is unavailable." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/game": {
+      "get": {
+        "operationId": "getTeamMatchV2Game",
+        "summary": "Get a private V2 Team Match seat snapshot",
+        "description": "Returns only the authenticated member's own hand and legal decisions plus safe public events.",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          { "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "afterSequence", "in": "query", "required": false, "schema": { "type": "integer", "minimum": -1 } }
+        ],
+        "responses": {
+          "200": { "description": "Private seat snapshot.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "400": { "description": "Invalid event cursor." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "Game has not started." }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/game/actions": {
+      "post": {
+        "operationId": "submitTeamMatchV2GameAction",
+        "summary": "Submit a revision-checked private-seat action",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } },
+        "responses": {
+          "200": { "description": "Updated private seat snapshot.", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "400": { "description": "Invalid revision, action or command ID." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "Stale, duplicate or currently paused action." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}/game/bots/resume": {
+      "post": {
+        "operationId": "resumeTeamMatchV2Bots",
+        "summary": "Resume bot automation for a Team Match table",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2BotResumeRequest" } } } },
+        "responses": {
+          "200": { "description": "Bot automation resumed.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2BotResumeResponse" } } } },
+          "400": { "description": "Invalid table." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Match missing or caller not a member." },
+          "409": { "description": "The game has not started or the table is paused for replacement." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
     "/api/multiplayer/lobbies": {
       "post": {
         "operationId": "createMultiplayerLobby",
@@ -1148,6 +1355,63 @@
           "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
           "reservedUserId": { "type": "string", "nullable": true, "maxLength": 128, "description": "Stable authenticated account ID; never returned by lobby responses." }
         }
+      },
+      "TeamMatchV2ReplacementInvitationResponse": {
+        "type": "object",
+        "required": ["invitationId", "matchId", "matchName", "table", "seat", "createdAt"],
+        "properties": {
+          "invitationId": { "type": "string", "description": "Opaque named invitation identifier, not a registry invitation identity." },
+          "matchId": { "type": "string" },
+          "matchName": { "type": "string" },
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "createdAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "TeamMatchV2FixedSeatRequest": {
+        "type": "object",
+        "required": ["table", "seat"],
+        "properties": {
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] }
+        }
+      },
+      "TeamMatchV2ReplacementInvitationRequest": {
+        "type": "object",
+        "required": ["table", "seat", "userId"],
+        "properties": {
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "userId": { "type": "string", "maxLength": 128 }
+        }
+      },
+      "TeamMatchV2ReplacementBotRequest": {
+        "type": "object",
+        "required": ["table", "seat", "botProfileId"],
+        "properties": {
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "botProfileId": { "type": "string", "enum": ["random", "beginner", "skilled", "expert", "master"] }
+        }
+      },
+      "TeamMatchV2InactivityReportRequest": {
+        "type": "object",
+        "required": ["table", "seat"],
+        "properties": {
+          "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "reason": { "type": "string", "nullable": true, "maxLength": 300 }
+        }
+      },
+      "TeamMatchV2BotResumeRequest": {
+        "type": "object",
+        "required": ["table"],
+        "properties": { "table": { "type": "integer", "minimum": 1, "maximum": 2 } }
+      },
+      "TeamMatchV2BotResumeResponse": {
+        "type": "object",
+        "required": ["resumed"],
+        "properties": { "resumed": { "type": "boolean" } }
       },
       "TeamMatchV2LobbyResponse": {
         "type": "object",
