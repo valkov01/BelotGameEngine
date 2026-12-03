@@ -180,6 +180,55 @@ public sealed class TeamMatchTerminalLifecycleTests
                 "host").Status);
     }
 
+    [Fact]
+    public async Task ActualDuplicateReleasePreservesOriginalTimestampAndRejectsReasonMismatch()
+    {
+        var fixture = new Fixture(601);
+        var created = await fixture.CreateAsync("host");
+        var transitioned = fixture.Rooms.BeginTerminalTransition(
+            created.Lobby!.MatchId,
+            "host",
+            TeamMatchLobbyLifecycleState.Cancelled);
+        Assert.Equal(TeamMatchTerminalStatus.Success, transitioned.Status);
+        var released = await fixture.Registry.ReleaseTeamMatchTerminalAsync(
+            fixture.Rooms,
+            transitioned);
+        Assert.Equal(TeamMatchTerminalStatus.Success, released.Status);
+        var record = await fixture.Registry.FindInvitationByIdForAuditAsync(
+            transitioned.Release!.InvitationId);
+        var originalReleasedAt = record!.ReleasedAt;
+
+        var duplicate = transitioned with
+        {
+            Status = TeamMatchTerminalStatus.Success,
+        };
+        fixture.Rooms.RestoreTerminalReleaseForAudit(
+            transitioned.Release);
+        var repeated = await fixture.Registry.ReleaseTeamMatchTerminalAsync(
+            fixture.Rooms,
+            duplicate);
+        Assert.Equal(TeamMatchTerminalStatus.Success, repeated.Status);
+        var after = await fixture.Registry.FindInvitationByIdForAuditAsync(
+            transitioned.Release.InvitationId);
+        Assert.Equal(originalReleasedAt, after!.ReleasedAt);
+
+        fixture.Rooms.RestoreTerminalReleaseForAudit(
+            transitioned.Release with
+            {
+                Reason = LobbyInvitationReleaseReason.Expired,
+            });
+        var mismatch = await fixture.Registry.ReleaseTeamMatchTerminalAsync(
+            fixture.Rooms,
+            duplicate with
+            {
+                Release = transitioned.Release with
+                {
+                    Reason = LobbyInvitationReleaseReason.Expired,
+                },
+            });
+        Assert.Equal(TeamMatchTerminalStatus.Conflict, mismatch.Status);
+    }
+
     private sealed class Fixture
     {
         private readonly Clock clock = new();

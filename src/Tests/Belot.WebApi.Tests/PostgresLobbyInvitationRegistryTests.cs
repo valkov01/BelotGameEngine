@@ -1414,10 +1414,12 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 "cancel-host",
                 new CreateTeamMatchRequest());
         Assert.Equal(
-            TeamMatchLobbyStatus.Success,
-            cancelledRooms.CancelForLifecycle(
+            TeamMatchTerminalStatus.Success,
+            (await new TeamMatchCoordinatedLifecycleService(
+                cancelledRegistry,
+                cancelledRooms).CancelAsync(
                 cancelled.Lobby!.MatchId,
-                "cancel-host").Status);
+                "cancel-host")).Status);
         Assert.Equal(
             TeamMatchInvitationRotationStatus.Conflict,
             (await new TeamMatchCoordinatedRotationService(
@@ -2956,16 +2958,61 @@ public sealed class PostgresLobbyInvitationRegistryTests
         var releasedAt = await ReadReleasedAtAsync(
             context,
             failureCreated.Invitation!.Invitation!.InvitationId);
+        failureRooms.RestoreTerminalReleaseForAudit(
+            retried.Release!);
         var duplicate = await new TeamMatchCoordinatedLifecycleService(
             retryRegistry,
             failureRooms).RetryReleaseAsync(
                 failureCreated.Lobby.MatchId);
-        Assert.Equal(TeamMatchTerminalStatus.NotFound, duplicate.Status);
+        Assert.Equal(TeamMatchTerminalStatus.Success, duplicate.Status);
         Assert.Equal(
             releasedAt,
             await ReadReleasedAtAsync(
                 context,
                 failureCreated.Invitation.Invitation.InvitationId));
+
+        var cleanupAfterReconcileRooms = CreateTeamRooms(context);
+        var cleanupAfterReconcileCreation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 906 },
+                initialFillSequence: 966));
+        var cleanupAfterReconcileCreated =
+            await new TeamMatchCoordinatedCreationService(
+                cleanupAfterReconcileCreation,
+                cleanupAfterReconcileRooms).CreateAsync(
+                    "cleanup-reconcile-host",
+                    new CreateTeamMatchRequest());
+        var transitioned = cleanupAfterReconcileRooms
+            .BeginTerminalTransition(
+                cleanupAfterReconcileCreated.Lobby!.MatchId,
+                "cleanup-reconcile-host",
+                TeamMatchLobbyLifecycleState.Cancelled);
+        Assert.True(await cleanupAfterReconcileCreation.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            cleanupAfterReconcileCreated.Lobby.MatchId,
+            LobbyInvitationReleaseReason.Cancelled));
+        var terminalCleanupCalls = 0;
+        var alreadyReleasedRegistry = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            afterTransactionDispose: (_, _) =>
+            {
+                if (Interlocked.Increment(ref terminalCleanupCalls) == 1)
+                {
+                    throw new InvalidOperationException(
+                        "private already-released cleanup detail");
+                }
+
+                return Task.CompletedTask;
+            });
+        var alreadyReleased =
+            await new TeamMatchCoordinatedLifecycleService(
+                alreadyReleasedRegistry,
+                cleanupAfterReconcileRooms).RetryReleaseAsync(
+                    cleanupAfterReconcileCreated.Lobby.MatchId);
+        Assert.Equal(
+            TeamMatchTerminalStatus.Success,
+            alreadyReleased.Status);
+        Assert.Equal(1, terminalCleanupCalls);
 
         var cleanupRooms = CreateTeamRooms(context);
         var cleanupCreation = context.CreateRegistry(
@@ -3250,6 +3297,50 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Equal(
             LobbyInvitationReleaseReason.Rotated.ToString(),
             originalReason);
+    }
+
+    [PostgresInvitationFact]
+    public async Task LazyExpirationDuringRotationHandoffReleasesPublishedInvitation()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 941 },
+                initialFillSequence: 1040));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creation,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var rotationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 942 },
+                initialFillSequence: 1050),
+            afterTeamMatchRotationCommit: (_, _) =>
+            {
+                context.Advance(
+                    TeamMatchLobbyService.WaitingLifetime);
+                rooms.GetLifecycleStateForAudit(
+                    created.Lobby!.MatchId);
+                return Task.CompletedTask;
+            });
+
+        var rotated = await new TeamMatchCoordinatedRotationService(
+            rotationRegistry,
+            rooms).RotateAsync(
+                created.Lobby!.MatchId,
+                "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            rotated.Status);
+        var terminal =
+            await new TeamMatchCoordinatedLifecycleService(
+                rotationRegistry,
+                rooms).ExpireAsync(
+                    created.Lobby.MatchId);
+        Assert.Equal(TeamMatchTerminalStatus.Success, terminal.Status);
+        Assert.Null(await rotationRegistry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId));
     }
 
     private static async Task FinishTeamMatchAsync(

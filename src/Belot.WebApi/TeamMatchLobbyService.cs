@@ -983,12 +983,6 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
-            if (match.RegistryManaged)
-            {
-                return Conflict(
-                    "Use the coordinated cancellation path for this Team Match.");
-            }
-
             var lifecycleError = this.PrestartMutationError(match);
             if (lifecycleError != null)
             {
@@ -1592,6 +1586,13 @@ internal sealed partial class TeamMatchLobbyService
                 return host;
             }
 
+            var managed = this.Find(matchId);
+            if (managed?.RegistryManaged == true)
+            {
+                return Conflict(
+                    "Use the coordinated cancellation path for this Team Match.");
+            }
+
             var match = this.rooms[matchId];
             if (match.LifecycleVersion == TeamMatchLobbyLifecycleVersion.Legacy)
             {
@@ -1640,12 +1641,17 @@ internal sealed partial class TeamMatchLobbyService
                     TeamMatchTerminalStatus.Forbidden);
             }
 
-            if (terminal != TeamMatchLobbyLifecycleState.Cancelled
-                && room.LifecycleState
-                    is TeamMatchLobbyLifecycleState.Starting
-                    or TeamMatchLobbyLifecycleState.Started
-                && (room.StartAttemptId is not null
-                    || room.InvitationRotationAttemptId is not null))
+            if (!room.RegistryManaged
+                || room.InvitationId is null
+                || room.InvitationOwnerGeneration is null)
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.Conflict,
+                    Error: "The Team Match is not registry-managed V2.");
+            }
+
+            if (room.StartAttemptId is not null
+                || room.InvitationRotationAttemptId is not null)
             {
                 return new TeamMatchTerminalResult(
                     TeamMatchTerminalStatus.Conflict,
@@ -1709,15 +1715,6 @@ internal sealed partial class TeamMatchLobbyService
                     nameof(terminal));
             }
 
-            if (!room.RegistryManaged
-                || room.InvitationId is null
-                || room.InvitationOwnerGeneration is null)
-            {
-                return new TeamMatchTerminalResult(
-                    TeamMatchTerminalStatus.Conflict,
-                    Error: "The Team Match is not registry-managed V2.");
-            }
-
             var releaseReason = terminal switch
             {
                 TeamMatchLobbyLifecycleState.Completed =>
@@ -1776,6 +1773,20 @@ internal sealed partial class TeamMatchLobbyService
 
             room.TerminalRelease = null;
             return true;
+        }
+    }
+
+    internal void RestoreTerminalReleaseForAudit(
+        TeamMatchTerminalRelease release)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(release.MatchId);
+            if (room is not null
+                && room.TerminalRelease is null)
+            {
+                room.TerminalRelease = release;
+            }
         }
     }
 
@@ -1999,7 +2010,9 @@ internal sealed partial class TeamMatchLobbyService
 
         if (room.RegistryManaged
             && (room.InvitationRotationAttemptId is not null
-                || room.StartAttemptId is not null))
+                || room.StartAttemptId is not null
+                || room.InvitationRotationCandidateId is not null
+                || room.StartUnresolved))
         {
             return false;
         }

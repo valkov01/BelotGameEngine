@@ -1646,6 +1646,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             var session = await this.OpenLockedSessionAsync(
                 cancellationToken);
             var confirmed = false;
+            var disposed = false;
             try
             {
                 var result = await ReleaseExactTerminalAsync(
@@ -1670,7 +1671,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                         };
                     }
 
-                    await session.Transaction.CommitAsync(cancellationToken);
+                    confirmed = true;
                     rooms.AcknowledgeTerminalRelease(release);
                     return terminal;
                 }
@@ -1687,14 +1688,14 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 catch
                 {
                     LobbyInvitationRecord? exact = null;
-                    Exception? cleanupFailure = null;
                     try
                     {
                         await session.DisposeAsync();
+                        disposed = true;
                     }
-                    catch (Exception failure)
+                    catch
                     {
-                        cleanupFailure = failure;
+                        // Reconciliation still runs after both cleanup paths.
                     }
 
                     try
@@ -1730,14 +1731,17 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             }
             finally
             {
-                try
+                if (!disposed)
                 {
-                    await session.DisposeAsync();
-                }
-                catch (LobbyInvitationStorageException)
-                    when (confirmed)
-                {
-                    // The exact registry release is authoritative.
+                    try
+                    {
+                        await session.DisposeAsync();
+                    }
+                    catch (LobbyInvitationStorageException)
+                        when (confirmed)
+                    {
+                        // The exact registry release is authoritative.
+                    }
                 }
             }
         });

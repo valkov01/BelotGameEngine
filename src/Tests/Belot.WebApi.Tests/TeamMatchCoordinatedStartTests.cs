@@ -111,6 +111,21 @@ public sealed class TeamMatchCoordinatedStartTests
             TeamMatchLobbyLifecycleState.Waiting,
             closed.Rooms.GetLifecycleStateForAudit(
                 closedReady.Lobby.MatchId));
+        var movableFixture = new Fixture(207);
+        var movable = await movableFixture.CreateAsync("movable-host");
+        Assert.Equal(
+            TeamMatchLobbyStatus.Success,
+            movableFixture.Rooms.Move(
+                movable.Lobby!.MatchId,
+                "movable-host",
+                new MoveTeamMatchSeatRequest(
+                    1,
+                    PlayerPosition.North)).Status);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Conflict,
+            movableFixture.Rooms.CancelForLifecycle(
+                movable.Lobby.MatchId,
+                "movable-host").Status);
 
         var capacity = new Fixture(204, 205, 1);
         var first = await capacity.CreateReadyAsync("first-host");

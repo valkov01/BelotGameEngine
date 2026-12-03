@@ -121,10 +121,12 @@ public sealed class TeamMatchInvitationRotationTests
         var cancelledFixture = new Fixture(204);
         var cancelledMatch = await cancelledFixture.CreateAsync("host");
         Assert.Equal(
-            TeamMatchLobbyStatus.Success,
-            cancelledFixture.Rooms.CancelForLifecycle(
+            TeamMatchTerminalStatus.Success,
+            (await new TeamMatchCoordinatedLifecycleService(
+                cancelledFixture.Registry,
+                cancelledFixture.Rooms).CancelAsync(
                 cancelledMatch.Lobby!.MatchId,
-                "host").Status);
+                "host")).Status);
         Assert.Equal(
             TeamMatchInvitationRotationStatus.Conflict,
             (await cancelledFixture.Rotation.RotateAsync(

@@ -706,15 +706,8 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 nameof(terminal));
         lock (this.gate)
         {
-            var target = new TargetKey(
-                LobbyInvitationMode.TeamMatch,
-                release.MatchId);
-            if (!this.activeByTarget.TryGetValue(
-                    target,
-                    out var invitationId)
-                || invitationId != release.InvitationId
-                || !this.invitations.TryGetValue(
-                    invitationId,
+            if (!this.invitations.TryGetValue(
+                    release.InvitationId,
                     out var stored)
                 || stored.Record.Mode != LobbyInvitationMode.TeamMatch
                 || stored.Record.TargetId != release.MatchId
@@ -744,12 +737,42 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                 return Task.FromResult(terminal);
             }
 
+            var target = new TargetKey(
+                LobbyInvitationMode.TeamMatch,
+                release.MatchId);
+            if (!this.activeByTarget.TryGetValue(
+                    target,
+                    out var activeId)
+                || activeId != stored.Record.InvitationId)
+            {
+                return Task.FromResult(
+                    terminal with
+                    {
+                        Status = TeamMatchTerminalStatus.Conflict,
+                        Error = "The Team Match invitation is not actively owned.",
+                    });
+            }
+
             this.Release(
                 stored,
                 this.GetCurrentTime(),
                 release.Reason);
             rooms.AcknowledgeTerminalRelease(release);
             return Task.FromResult(terminal);
+        }
+    }
+
+    internal Task<LobbyInvitationRecord?> FindInvitationByIdForAuditAsync(
+        Guid invitationId)
+    {
+        lock (this.gate)
+        {
+            return Task.FromResult<LobbyInvitationRecord?>(
+                this.invitations.TryGetValue(
+                    invitationId,
+                    out var invitation)
+                    ? invitation.Record
+                    : null);
         }
     }
 
