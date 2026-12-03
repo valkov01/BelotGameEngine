@@ -248,6 +248,23 @@ builder.Services.AddSingleton(services =>
         services));
 builder.Services.AddSingleton<TeamMatchCoordinatedStartService>();
 builder.Services.AddSingleton<TeamMatchCoordinatedLifecycleService>();
+builder.Services.AddSingleton<Func<TeamMatchCoordinatedLifecycleService>>(
+    services => () =>
+        services.GetRequiredService<TeamMatchCoordinatedLifecycleService>());
+builder.Services.AddSingleton<Func<ILobbyInvitationRegistry>>(
+    services => () =>
+        services.GetRequiredService<ILobbyInvitationRegistry>());
+builder.Services.AddOptions<TeamMatchMaintenanceOptions>()
+    .Bind(builder.Configuration.GetSection(
+        TeamMatchMaintenanceOptions.SectionName))
+    .Validate(
+        options =>
+            options.Interval >= TimeSpan.FromSeconds(1)
+            && options.Interval <= TimeSpan.FromDays(1)
+            && options.BatchSize is >= 1 and <= 64,
+        "Team Match maintenance bounds are invalid.")
+    .ValidateOnStart();
+builder.Services.AddHostedService<TeamMatchMaintenanceService>();
 builder.Services.AddHostedService<TeamMatchBotAutomationService>();
 
 var app = builder.Build();

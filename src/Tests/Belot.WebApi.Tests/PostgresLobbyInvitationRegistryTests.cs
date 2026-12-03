@@ -9,6 +9,7 @@ using Belot.Engine.Players;
 using Belot.WebApi;
 
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Options;
 
 using Npgsql;
 using NpgsqlTypes;
@@ -3241,6 +3242,271 @@ public sealed class PostgresLobbyInvitationRegistryTests
             rooms.GetMemberResults(
                 created.Lobby.MatchId,
                 "host").Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task MaintenanceRetriesTerminalReleaseAndCreationCompensation()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 951 },
+                initialFillSequence: 1100));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creation,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var pending = rooms.BeginTerminalTransition(
+            created.Lobby!.MatchId,
+            "host",
+            TeamMatchLobbyLifecycleState.Cancelled);
+        var first = true;
+        var failingRelease = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            commit: (transaction, cancellationToken) =>
+                Interlocked.Exchange(ref first, false)
+                    ? Task.FromException(
+                        new InvalidOperationException(
+                            "release unavailable"))
+                    : transaction.CommitAsync(cancellationToken));
+        var terminal = new TeamMatchCoordinatedLifecycleService(
+            failingRelease,
+            rooms);
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => failingRelease.ReleaseTeamMatchTerminalAsync(
+                rooms,
+                pending,
+                CancellationToken.None));
+
+        var maintenance = new TeamMatchMaintenanceService(
+            Options.Create(
+                new TeamMatchMaintenanceOptions
+                {
+                    Enabled = true,
+                    BatchSize = 4,
+                    Interval = TimeSpan.FromMinutes(1),
+                }),
+            new DatabaseClock(context),
+            rooms,
+            () => terminal,
+            () => failingRelease,
+            Microsoft.Extensions.Logging.Abstractions
+                .NullLogger<TeamMatchMaintenanceService>.Instance);
+        await maintenance.RunOnceAsync(CancellationToken.None);
+        Assert.Null(await failingRelease.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId));
+
+        var compensationAttempts = 0;
+        var compensationRooms = CreateTeamRooms(
+            context,
+            _ => throw new InvalidOperationException(
+                "publication failed"));
+        var compensationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 952 },
+                initialFillSequence: 1110),
+            beforeCompensate: (_, _) =>
+            {
+                if (Interlocked.Increment(ref compensationAttempts) == 1)
+                {
+                    throw new InvalidOperationException(
+                        "compensation unavailable");
+                }
+
+                return Task.CompletedTask;
+            });
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => new TeamMatchCoordinatedCreationService(
+                compensationRegistry,
+                compensationRooms).CreateAsync(
+                    "compensation-host",
+                    new CreateTeamMatchRequest()));
+        var compensationMaintenance =
+            new TeamMatchMaintenanceService(
+                Options.Create(
+                    new TeamMatchMaintenanceOptions
+                    {
+                        Enabled = true,
+                        BatchSize = 4,
+                        Interval = TimeSpan.FromMinutes(1),
+                    }),
+                new DatabaseClock(context),
+                compensationRooms,
+                () => new TeamMatchCoordinatedLifecycleService(
+                    compensationRegistry,
+                    compensationRooms),
+                () => compensationRegistry,
+                Microsoft.Extensions.Logging.Abstractions
+                    .NullLogger<TeamMatchMaintenanceService>.Instance);
+        await compensationMaintenance.RunOnceAsync(
+            CancellationToken.None);
+        Assert.Equal(
+            0,
+            compensationRegistry
+                .PendingTeamMatchCompensationCountForAudit());
+    }
+
+    [PostgresInvitationFact]
+    public async Task MaintenanceReconcilesUnresolvedPostgresStartAndRotation()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var startCreation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 961 },
+                initialFillSequence: 1120));
+        var startCreated = await CreateReadyRegistryManagedTeamAsync(
+            startCreation,
+            rooms,
+            "start-host");
+        var startFailure = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            commit: async (transaction, cancellationToken) =>
+            {
+                await transaction.CommitAsync(cancellationToken);
+                throw new InvalidOperationException(
+                    "start acknowledgement lost");
+            },
+            beforeTeamMatchStartReconcile: (_, _) =>
+                throw new InvalidOperationException(
+                    "start reconciliation unavailable"));
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => new TeamMatchCoordinatedStartService(
+                startFailure,
+                rooms).StartAsync(
+                    startCreated.Lobby!.MatchId,
+                    "start-host"));
+
+        var rotationCreation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 962 },
+                initialFillSequence: 1130));
+        var rotationCreated =
+            await new TeamMatchCoordinatedCreationService(
+                rotationCreation,
+                rooms).CreateAsync(
+                    "rotation-host",
+                    new CreateTeamMatchRequest());
+        var rotationFailure = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 963 },
+                initialFillSequence: 1140),
+            commit: async (transaction, cancellationToken) =>
+            {
+                await transaction.CommitAsync(cancellationToken);
+                throw new InvalidOperationException(
+                    "rotation acknowledgement lost");
+            },
+            beforeTeamMatchRotationReconcile: (_, _) =>
+                throw new InvalidOperationException(
+                    "rotation reconciliation unavailable"));
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => new TeamMatchCoordinatedRotationService(
+                rotationFailure,
+                rooms).RotateAsync(
+                    rotationCreated.Lobby!.MatchId,
+                    "rotation-host"));
+
+        var recovery = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()));
+        var maintenance = new TeamMatchMaintenanceService(
+            Options.Create(
+                new TeamMatchMaintenanceOptions
+                {
+                    Enabled = true,
+                    BatchSize = 4,
+                    Interval = TimeSpan.FromMinutes(1),
+                }),
+            new DatabaseClock(context),
+            rooms,
+            () => new TeamMatchCoordinatedLifecycleService(
+                recovery,
+                rooms),
+            () => recovery,
+            Microsoft.Extensions.Logging.Abstractions
+                .NullLogger<TeamMatchMaintenanceService>.Instance);
+        await maintenance.RunOnceAsync(CancellationToken.None);
+
+        Assert.NotNull(rooms.GetCoordinatorForAudit(
+            startCreated.Lobby.MatchId));
+        Assert.NotNull(await recovery.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            rotationCreated.Lobby.MatchId));
+        Assert.Equal(
+            TeamMatchInvitationRotationAttemptState.None,
+            rooms.GetRotationStateForAudit(
+                rotationCreated.Lobby.MatchId));
+    }
+
+    [PostgresInvitationFact]
+    public async Task MaintenanceCompensationFailureDoesNotStarveLaterIdentity()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var publishedTargets = new Queue<string>();
+        string? permanentlyFailing = null;
+        var rooms = CreateTeamRooms(
+            context,
+            candidate =>
+            {
+                publishedTargets.Enqueue(candidate.MatchId);
+                throw new InvalidOperationException(
+                    "publication failed");
+            });
+        var registry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 971, 972 },
+                initialFillSequence: 1150),
+            beforeCompensate: (identity, _) =>
+            {
+                permanentlyFailing ??= publishedTargets.Peek();
+                return identity.TargetId == permanentlyFailing
+                    ? Task.FromException(
+                        new InvalidOperationException(
+                            "persistent failure"))
+                    : Task.CompletedTask;
+            });
+        var service = new TeamMatchCoordinatedCreationService(
+            registry,
+            rooms);
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => service.CreateAsync(
+                "first",
+                new CreateTeamMatchRequest()));
+        var firstTarget = permanentlyFailing!;
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => service.CreateAsync(
+                "second",
+                new CreateTeamMatchRequest()));
+
+        var maintenance = new TeamMatchMaintenanceService(
+            Options.Create(
+                new TeamMatchMaintenanceOptions
+                {
+                    Enabled = true,
+                    BatchSize = 2,
+                    Interval = TimeSpan.FromMinutes(1),
+                }),
+            new DatabaseClock(context),
+            rooms,
+            () => new TeamMatchCoordinatedLifecycleService(
+                registry,
+                rooms),
+            () => registry,
+            Microsoft.Extensions.Logging.Abstractions
+                .NullLogger<TeamMatchMaintenanceService>.Instance);
+        await maintenance.RunOnceAsync(CancellationToken.None);
+
+        Assert.Equal(
+            1,
+            registry.PendingTeamMatchCompensationCountForAudit());
+        Assert.NotNull(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            firstTarget));
+        Assert.Null(await registry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            publishedTargets.Single(
+                target => target != firstTarget)));
     }
 
     [PostgresInvitationFact]

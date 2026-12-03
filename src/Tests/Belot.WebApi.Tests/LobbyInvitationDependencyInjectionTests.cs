@@ -2,6 +2,7 @@
 
 using Belot.WebApi;
 
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -84,6 +85,22 @@ public sealed class LobbyInvitationDependencyInjectionTests
         var exception = Assert.Throws<OptionsValidationException>(
             () => provider.GetRequiredService<ILobbyInvitationRegistry>());
         Assert.DoesNotContain("not-a-valid-key", exception.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TeamMatchMaintenanceRejectsInvalidBounds()
+    {
+        using var factory = new ApiFactory()
+            .WithWebHostBuilder(builder =>
+                builder.ConfigureAppConfiguration(
+                    (_, configuration) =>
+                        configuration.AddInMemoryCollection(
+                            new Dictionary<string, string?>
+                            {
+                                ["TeamMatch:Maintenance:BatchSize"] = "0",
+                            })));
+
+        Assert.ThrowsAny<Exception>(() => factory.CreateClient());
     }
 
     private static IConfiguration CreateConfiguration(IReadOnlyDictionary<string, string?> extraValues)

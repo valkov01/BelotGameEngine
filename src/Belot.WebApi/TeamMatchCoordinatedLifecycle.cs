@@ -71,6 +71,44 @@ internal sealed class TeamMatchCoordinatedLifecycleService(
                 "The invitation provider does not support coordinated Team Match lifecycle."),
         };
 
+    public Task<TeamMatchLobbyResult> ReconcileStartAsync(
+        string matchId,
+        CancellationToken cancellationToken = default) =>
+        invitations switch
+        {
+            InMemoryLobbyInvitationRegistry memory =>
+                memory.ReconcileTeamMatchStartAsync(
+                    rooms,
+                    matchId,
+                    cancellationToken),
+            PostgresLobbyInvitationRegistry postgres =>
+                postgres.ReconcileTeamMatchStartAsync(
+                    rooms,
+                    matchId,
+                    cancellationToken),
+            _ => throw new InvalidOperationException(
+                "The invitation provider does not support Team Match start recovery."),
+        };
+
+    public Task<TeamMatchInvitationRotationResult> ReconcileRotationAsync(
+        string matchId,
+        CancellationToken cancellationToken = default) =>
+        invitations switch
+        {
+            InMemoryLobbyInvitationRegistry memory =>
+                memory.ReconcileTeamMatchRotationAsync(
+                    rooms,
+                    matchId,
+                    cancellationToken),
+            PostgresLobbyInvitationRegistry postgres =>
+                postgres.ReconcileTeamMatchRotationAsync(
+                    rooms,
+                    matchId,
+                    cancellationToken),
+            _ => throw new InvalidOperationException(
+                "The invitation provider does not support Team Match rotation recovery."),
+        };
+
     private async Task<TeamMatchTerminalResult> TransitionAsync(
         string matchId,
         string? userId,

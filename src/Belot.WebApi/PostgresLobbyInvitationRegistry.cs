@@ -511,6 +511,68 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             remaining);
     }
 
+    internal async Task<Guid?> RetryPendingTeamMatchCompensationsAfterAsync(
+        Guid? afterInvitationId,
+        int maximum,
+        CancellationToken cancellationToken)
+    {
+        TeamMatchCompensationEntry[] candidates;
+        lock (this.compensationGate)
+        {
+            candidates = this.pendingCompensations.Values
+                .Where(entry =>
+                    entry.State
+                        == TeamMatchCompensationState.FailedRetryable
+                    && (afterInvitationId is null
+                        || entry.Identity.InvitationId
+                            .CompareTo(afterInvitationId.Value) > 0))
+                .OrderBy(entry => entry.Identity.InvitationId)
+                .Take(maximum)
+                .ToArray();
+        }
+
+        Guid? last = afterInvitationId;
+        foreach (var entry in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            last = entry.Identity.InvitationId;
+            try
+            {
+                await this.CompensateTeamMatchAsync(
+                    entry.Identity,
+                    cancellationToken);
+            }
+            catch (Exception exception)
+                when (exception is LobbyInvitationStorageException
+                    or NpgsqlException
+                    or InvalidOperationException)
+            {
+                // One failed identity must not starve later candidates.
+            }
+        }
+
+        if (candidates.Length < maximum
+            && this.HasPendingCompensationBefore(
+                afterInvitationId))
+        {
+            return null;
+        }
+
+        return last;
+    }
+
+    private bool HasPendingCompensationBefore(Guid? cursor)
+    {
+        lock (this.compensationGate)
+        {
+            return cursor is not null
+                && this.pendingCompensations.Values.Any(entry =>
+                    entry.State
+                        == TeamMatchCompensationState.FailedRetryable
+                    && entry.Identity.InvitationId <= cursor.Value);
+        }
+    }
+
     internal int PendingTeamMatchCompensationCountForAudit()
     {
         lock (this.compensationGate)
@@ -1688,10 +1750,10 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 catch
                 {
                     LobbyInvitationRecord? exact = null;
+                    disposed = true;
                     try
                     {
                         await session.DisposeAsync();
-                        disposed = true;
                     }
                     catch
                     {
@@ -2083,6 +2145,126 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 {
                     throw cleanupFailure;
                 }
+            }
+        });
+
+    internal Task<TeamMatchLobbyResult> ReconcileTeamMatchStartAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            var session = await this.OpenLockedSessionAsync(
+                cancellationToken);
+            try
+            {
+                var claimed = rooms.ClaimUnresolvedStart(matchId);
+                if (claimed.Lease is null)
+                {
+                    return new TeamMatchLobbyResult(
+                        claimed.Status,
+                        Error: claimed.Error);
+                }
+
+                var lease = claimed.Lease;
+                var current = await this.FindActiveAsync(
+                    session.Connection,
+                    session.Transaction,
+                    LobbyInvitationMode.TeamMatch,
+                    matchId,
+                    this.GetCurrentTime(),
+                    cancellationToken);
+                if (!MatchesClosedTeamMatchStart(current, lease)
+                    && ClassifyTeamMatchStartInvitation(
+                        current,
+                        lease)
+                        != TeamMatchStartInvitationIdentity.Open)
+                {
+                    rooms.MarkStartUnresolved(lease);
+                    return new TeamMatchLobbyResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "The Team Match start identity is unresolved.");
+                }
+
+                if (MatchesClosedTeamMatchStart(current, lease))
+                {
+                    return rooms.PublishStarted(lease);
+                }
+
+                rooms.RollbackStart(lease);
+                return new TeamMatchLobbyResult(
+                    TeamMatchLobbyStatus.Success);
+            }
+            finally
+            {
+                await session.DisposeAsync();
+            }
+        });
+
+    internal Task<TeamMatchInvitationRotationResult>
+        ReconcileTeamMatchRotationAsync(
+            TeamMatchLobbyService rooms,
+            string matchId,
+            CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            var session = await this.OpenLockedSessionAsync(
+                cancellationToken);
+            try
+            {
+                var claimed = rooms.ClaimUnresolvedRotation(matchId);
+                var lease = claimed.Lease;
+                if (lease is null)
+                {
+                    return claimed;
+                }
+
+                var current = await this.FindActiveAsync(
+                    session.Connection,
+                    session.Transaction,
+                    LobbyInvitationMode.TeamMatch,
+                    matchId,
+                    this.GetCurrentTime(),
+                    cancellationToken);
+                if (current is null
+                    || current.TargetId != lease.MatchId
+                    || current.OwnerGeneration != lease.OwnerGeneration
+                    || current.AdmissionExpiresAt
+                        != lease.WaitingDeadlineAt)
+                {
+                    rooms.MarkRegistryManagedV2RotationUnresolved(
+                        lease);
+                    return new TeamMatchInvitationRotationResult(
+                        TeamMatchInvitationRotationStatus.Conflict,
+                        Error: "The Team Match rotation identity is unresolved.");
+                }
+
+                if (current.InvitationId == lease.CandidateInvitationId)
+                {
+                    return rooms.CompleteRegistryManagedV2Rotation(
+                        lease,
+                        current.InvitationId)
+                        ? new TeamMatchInvitationRotationResult(
+                            TeamMatchInvitationRotationStatus.Success)
+                        : new TeamMatchInvitationRotationResult(
+                            TeamMatchInvitationRotationStatus.Conflict);
+                }
+
+                if (current.InvitationId == lease.InvitationId)
+                {
+                    rooms.RollbackRegistryManagedV2Rotation(lease);
+                    return new TeamMatchInvitationRotationResult(
+                        TeamMatchInvitationRotationStatus.Success);
+                }
+
+                rooms.MarkRegistryManagedV2RotationUnresolved(lease);
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Conflict,
+                    Error: "The Team Match rotation identity is unexpected.");
+            }
+            finally
+            {
+                await session.DisposeAsync();
             }
         });
 

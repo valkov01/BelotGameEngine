@@ -762,6 +762,124 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<TeamMatchLobbyResult> ReconcileTeamMatchStartAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (this.gate)
+        {
+            var claimed = rooms.ClaimUnresolvedStart(matchId);
+            if (claimed.Status != TeamMatchLobbyStatus.Success)
+            {
+                return Task.FromResult(
+                    new TeamMatchLobbyResult(
+                        claimed.Status,
+                        Error: claimed.Error));
+            }
+
+            var lease = claimed.Lease!;
+            var key = new TargetKey(
+                LobbyInvitationMode.TeamMatch,
+                matchId);
+            if (!this.activeByTarget.TryGetValue(
+                    key,
+                    out var invitationId)
+                || invitationId != lease.InvitationId
+                || !this.invitations.TryGetValue(
+                    invitationId,
+                    out var stored)
+                || stored.Record.TargetId != lease.MatchId
+                || stored.Record.OwnerGeneration
+                    != lease.OwnerGeneration)
+            {
+                rooms.MarkStartUnresolved(lease);
+                return Task.FromResult(
+                    new TeamMatchLobbyResult(
+                        TeamMatchLobbyStatus.Conflict,
+                        Error: "The Team Match start identity is unresolved."));
+            }
+
+            if (stored.Record.AdmissionClosedAt is not null)
+            {
+                var published = rooms.PublishStarted(lease);
+                return Task.FromResult(published);
+            }
+
+            rooms.RollbackStart(lease);
+            return Task.FromResult(
+                new TeamMatchLobbyResult(
+                    TeamMatchLobbyStatus.Success));
+        }
+    }
+
+    internal Task<TeamMatchInvitationRotationResult>
+        ReconcileTeamMatchRotationAsync(
+            TeamMatchLobbyService rooms,
+            string matchId,
+            CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (this.gate)
+        {
+            var claimed = rooms.ClaimUnresolvedRotation(matchId);
+            var lease = claimed.Lease;
+            if (lease is null)
+            {
+                return Task.FromResult(claimed);
+            }
+
+            var key = new TargetKey(
+                LobbyInvitationMode.TeamMatch,
+                lease.MatchId);
+            if (!this.activeByTarget.TryGetValue(
+                    key,
+                    out var invitationId)
+                || !this.invitations.TryGetValue(
+                    invitationId,
+                    out var stored)
+                || stored.Record.TargetId != lease.MatchId
+                || stored.Record.OwnerGeneration
+                    != lease.OwnerGeneration
+                || stored.Record.AdmissionExpiresAt
+                    != lease.WaitingDeadlineAt)
+            {
+                rooms.MarkRegistryManagedV2RotationUnresolved(
+                    lease);
+                return Task.FromResult(
+                    new TeamMatchInvitationRotationResult(
+                        TeamMatchInvitationRotationStatus.Conflict,
+                        Error: "The Team Match rotation identity is unresolved."));
+            }
+
+            if (invitationId == lease.CandidateInvitationId)
+            {
+                return Task.FromResult(
+                    rooms.CompleteRegistryManagedV2Rotation(
+                        lease,
+                        invitationId)
+                        ? new TeamMatchInvitationRotationResult(
+                            TeamMatchInvitationRotationStatus.Success)
+                        : new TeamMatchInvitationRotationResult(
+                            TeamMatchInvitationRotationStatus.Conflict));
+            }
+
+            if (invitationId == lease.InvitationId)
+            {
+                rooms.RollbackRegistryManagedV2Rotation(lease);
+                return Task.FromResult(
+                    new TeamMatchInvitationRotationResult(
+                        TeamMatchInvitationRotationStatus.Success));
+            }
+
+            rooms.MarkRegistryManagedV2RotationUnresolved(lease);
+            return Task.FromResult(
+                new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Conflict));
+        }
+    }
+
     internal Task<LobbyInvitationRecord?> FindInvitationByIdForAuditAsync(
         Guid invitationId)
     {

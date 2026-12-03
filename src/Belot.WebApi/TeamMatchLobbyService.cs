@@ -162,6 +162,12 @@ internal sealed record TeamMatchStartRecoveryState(
     TeamMatchLobbyLifecycleState LifecycleState,
     TeamMatchCoreCoordinator? PendingGame);
 
+internal sealed record TeamMatchMaintenanceStart(
+    TeamMatchStartLease Lease);
+
+internal sealed record TeamMatchMaintenanceRotation(
+    TeamMatchInvitationRotationLease Lease);
+
 /// <summary>
 /// A10.3 private lobby state. Process-local pending #12 durable persistence.
 /// All admission, host, seat, reserve and start mutations are serialized together.
@@ -1456,6 +1462,185 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
+    internal TeamMatchInvitationRotationAttemptState?
+        GetRotationStateForAudit(string matchId)
+    {
+        lock (this.gate)
+        {
+            return this.Find(matchId)?
+                .InvitationRotationAttemptState;
+        }
+    }
+
+    internal IReadOnlyList<string> ExpiringWaitingBatch(
+        string? afterMatchId,
+        int maximum)
+    {
+        lock (this.gate)
+        {
+            var now = this.timeProvider.GetUtcNow();
+            return this.rooms.Values
+                .Where(room =>
+                    room.RegistryManaged
+                    && room.LifecycleState == TeamMatchLobbyLifecycleState.Waiting
+                    && room.StartAttemptId is null
+                    && room.InvitationRotationAttemptId is null
+                    && room.WaitingDeadlineAt <= now)
+                .Select(room => room.Id)
+                .Where(id => afterMatchId is null
+                    || string.CompareOrdinal(id, afterMatchId) > 0)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .Take(maximum)
+                .ToArray();
+        }
+    }
+
+    internal IReadOnlyList<string> TerminalReleaseBatch(
+        string? afterMatchId,
+        int maximum)
+    {
+        lock (this.gate)
+        {
+            return this.rooms.Values
+                .Where(room => room.TerminalRelease is not null)
+                .Select(room => room.Id)
+                .Where(id => afterMatchId is null
+                    || string.CompareOrdinal(id, afterMatchId) > 0)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .Take(maximum)
+                .ToArray();
+        }
+    }
+
+    internal IReadOnlyList<string> CompletedTeamMatchBatch(
+        string? afterMatchId,
+        int maximum)
+    {
+        lock (this.gate)
+        {
+            foreach (var room in this.rooms.Values)
+            {
+                RefreshLifecycleCompletion(room);
+            }
+
+            return this.rooms.Values
+                .Where(room =>
+                    room.LifecycleState == TeamMatchLobbyLifecycleState.Completed
+                    && room.TerminalRelease is not null)
+                .Select(room => room.Id)
+                .Where(id => afterMatchId is null
+                    || string.CompareOrdinal(id, afterMatchId) > 0)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .Take(maximum)
+                .ToArray();
+        }
+    }
+
+    internal IReadOnlyList<string> UnresolvedStartBatch(
+        string? afterMatchId,
+        int maximum)
+    {
+        lock (this.gate)
+        {
+            return this.rooms.Values
+                .Where(room =>
+                    room.StartUnresolved
+                    && room.StartAttemptId is not null
+                    && room.StartExecutionId is null
+                    && room.PendingGame is not null)
+                .Select(room => room.Id)
+                .Where(id => afterMatchId is null
+                    || string.CompareOrdinal(id, afterMatchId) > 0)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .Take(maximum)
+                .ToArray();
+        }
+    }
+
+    internal IReadOnlyList<string> UnresolvedRotationBatch(
+        string? afterMatchId,
+        int maximum)
+    {
+        lock (this.gate)
+        {
+            return this.rooms.Values
+                .Where(room =>
+                    room.InvitationRotationAttemptState
+                        == TeamMatchInvitationRotationAttemptState.Unresolved
+                    && room.InvitationRotationExecutionId is null)
+                .Select(room => room.Id)
+                .Where(id => afterMatchId is null
+                    || string.CompareOrdinal(id, afterMatchId) > 0)
+                .OrderBy(id => id, StringComparer.Ordinal)
+                .Take(maximum)
+                .ToArray();
+        }
+    }
+
+    internal TeamMatchStartBeginResult ClaimUnresolvedStart(
+        string matchId)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            if (room is null
+                || !room.StartUnresolved
+                || room.StartAttemptId is null
+                || room.StartExecutionId is not null
+                || room.StartAttemptId is not { } attemptId)
+            {
+                return new TeamMatchStartBeginResult(
+                    TeamMatchLobbyStatus.Conflict,
+                    Error: "The Team Match start is not available for recovery.");
+            }
+
+            var executionId = Guid.NewGuid();
+            room.StartExecutionId = executionId;
+            return new TeamMatchStartBeginResult(
+                TeamMatchLobbyStatus.Success,
+                ExistingStartLease(
+                    room,
+                    attemptId,
+                    executionId,
+                    isRecovery: true));
+        }
+    }
+
+    internal TeamMatchInvitationRotationResult ClaimUnresolvedRotation(
+        string matchId)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            if (room is null
+                || room.InvitationRotationAttemptState
+                    != TeamMatchInvitationRotationAttemptState.Unresolved
+                || room.InvitationRotationAttemptId is null
+                || room.InvitationRotationExecutionId is not null)
+            {
+                return new TeamMatchInvitationRotationResult(
+                    TeamMatchInvitationRotationStatus.Conflict,
+                    Error: "The Team Match rotation is not available for recovery.");
+            }
+
+            var executionId = Guid.NewGuid();
+            room.InvitationRotationExecutionId = executionId;
+            room.InvitationRotationAttemptState =
+                TeamMatchInvitationRotationAttemptState.RecoveryInProgress;
+            return new TeamMatchInvitationRotationResult(
+                TeamMatchInvitationRotationStatus.Success,
+                Lease: new TeamMatchInvitationRotationLease(
+                    room.Id,
+                    room.HostId,
+                    room.InvitationOwnerGeneration!,
+                    room.InvitationId!.Value,
+                    room.InvitationRotationAttemptId.Value,
+                    executionId,
+                    room.WaitingDeadlineAt,
+                    room.InvitationRotationCandidateId));
+        }
+    }
+
     internal TeamMatchLobbyResult PublishStarted(
         TeamMatchStartLease lease)
     {
@@ -1557,6 +1742,15 @@ internal sealed partial class TeamMatchLobbyService
             this.ExpireWaiting(match);
             RefreshLifecycleCompletion(match);
             return match.LifecycleState;
+        }
+    }
+
+    internal TeamMatchLobbyLifecycleState?
+        GetLifecycleStateSnapshotForAudit(string matchId)
+    {
+        lock (this.gate)
+        {
+            return this.Find(matchId)?.LifecycleState;
         }
     }
 
