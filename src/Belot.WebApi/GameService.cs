@@ -130,7 +130,12 @@ internal sealed class GameService
         players[PlayerPosition.North.Index()] = BotProfiles.Create(bots["North"]);
         players[PlayerPosition.West.Index()] = BotProfiles.Create(bots["West"]);
 
-        var match = new BelotMatch(options: new BelotMatchOptions { FirstToPlay = PlayerPosition.South, RecordHistory = true });
+        var match = new BelotMatch(options: new BelotMatchOptions
+        {
+            FirstToPlay = PlayerPosition.South,
+            RecordHistory = true,
+            HumanSeats = PlayerPosition.South,
+        });
         match.Start();
         var game = this.store.Add(match, bots, players);
         return game is null

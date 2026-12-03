@@ -131,6 +131,7 @@ builder.Services.AddRateLimiter(options =>
 });
 builder.Services.AddSingleton<HybridRateLimiter>();
 
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameStore>();
 builder.Services.AddSingleton<GameService>();
 builder.Services.AddSingleton<DebugHandsAccess>();
@@ -156,19 +157,126 @@ builder.Services.AddSingleton<IMultiplayerRealtimePublisher>(
     services => services.GetRequiredService<MultiplayerRealtimePublisher>());
 if (string.IsNullOrWhiteSpace(postgresConnectionString))
 {
-    builder.Services.AddSingleton<IMultiplayerRoomRepository, InMemoryMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<InMemoryMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<IMultiplayerRoomRepository>(services => services.GetRequiredService<InMemoryMultiplayerRoomRepository>());
+    builder.Services.AddSingleton<IMultiplayerPrestartRepository>(services => services.GetRequiredService<InMemoryMultiplayerRoomRepository>());
 }
 else
 {
-    builder.Services.AddSingleton(Npgsql.NpgsqlDataSource.Create(postgresConnectionString));
-    builder.Services.AddSingleton<IMultiplayerRoomRepository, PostgresMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<PostgresMultiplayerRoomRepository>();
+    builder.Services.AddSingleton<IMultiplayerRoomRepository>(services => services.GetRequiredService<PostgresMultiplayerRoomRepository>());
+    builder.Services.AddSingleton<IMultiplayerPrestartRepository>(services => services.GetRequiredService<PostgresMultiplayerRoomRepository>());
 }
 
+builder.Services.AddLobbyInvitationRegistry(builder.Configuration);
+builder.Services.AddOptions<MultiplayerV2Options>()
+    .Bind(builder.Configuration.GetSection(MultiplayerV2Options.SectionName))
+    .Validate(options => options.ValidLimits(), "Multiplayer v2 rate limit bounds are invalid.")
+    .Validate(options => !options.Enabled || builder.Configuration.GetValue("Multiplayer:Maintenance:Enabled", false),
+        "Multiplayer v2 requires multiplayer maintenance.")
+    .Validate(options => !options.Enabled || V2InvitationConfigurationValid(builder.Configuration),
+        "Multiplayer v2 requires valid lobby invitation keys.")
+    .ValidateOnStart();
+builder.Services.AddSingleton<MultiplayerV2RateLimiter>();
+builder.Services.AddSingleton<MultiplayerV2LobbyService>();
+builder.Services.AddOptions<TeamMatchV2Options>()
+    .Bind(builder.Configuration.GetSection(TeamMatchV2Options.SectionName))
+    .Validate(options => !options.Enabled
+        || builder.Configuration.GetValue(
+            "TeamMatch:Maintenance:Enabled",
+            false),
+        "Team Match v2 requires Team Match maintenance.")
+    .Validate(options => !options.Enabled
+        || V2InvitationConfigurationValid(builder.Configuration),
+        "Team Match v2 requires valid lobby invitation keys.")
+    .ValidateOnStart();
+builder.Services.AddSingleton<Func<ICoordinatedMultiplayerStart>>(services => () =>
+{
+    var invitations = services.GetRequiredService<ILobbyInvitationRegistry>();
+    return invitations switch
+    {
+        InMemoryLobbyInvitationRegistry memory => new InMemoryCoordinatedMultiplayerStart(
+            memory, services.GetRequiredService<InMemoryMultiplayerRoomRepository>()),
+        PostgresLobbyInvitationRegistry postgres => postgres,
+        _ => throw new InvalidOperationException("The invitation provider does not support coordinated multiplayer start."),
+    };
+});
+builder.Services.AddSingleton<Func<ICoordinatedMultiplayerClosure>>(services => () =>
+{
+    var invitations = services.GetRequiredService<ILobbyInvitationRegistry>();
+    return invitations switch
+    {
+        InMemoryLobbyInvitationRegistry memory => new InMemoryCoordinatedMultiplayerClosure(
+            memory, services.GetRequiredService<InMemoryMultiplayerRoomRepository>()),
+        PostgresLobbyInvitationRegistry postgres => postgres,
+        _ => throw new InvalidOperationException("The invitation provider does not support coordinated multiplayer closure."),
+    };
+});
+builder.Services.AddSingleton<Func<ICoordinatedMultiplayerCompletion>>(services => () =>
+{
+    var invitations = services.GetRequiredService<ILobbyInvitationRegistry>();
+    return invitations switch
+    {
+        InMemoryLobbyInvitationRegistry memory => new InMemoryCoordinatedMultiplayerCompletion(
+            memory, services.GetRequiredService<InMemoryMultiplayerRoomRepository>()),
+        PostgresLobbyInvitationRegistry postgres => postgres,
+        _ => throw new InvalidOperationException("The invitation provider does not support coordinated multiplayer completion."),
+    };
+});
+builder.Services.AddOptions<MultiplayerMaintenanceOptions>()
+    .Bind(builder.Configuration.GetSection(MultiplayerMaintenanceOptions.SectionName))
+    .Validate(
+        options => options.Interval >= TimeSpan.FromSeconds(1)
+            && options.Interval <= TimeSpan.FromDays(1)
+            && options.BatchSize is >= 1 and <= PrestartClosurePolicy.MaximumBatchSize,
+        "Multiplayer maintenance bounds are invalid.")
+    .ValidateOnStart();
+builder.Services.AddHostedService<MultiplayerMaintenanceService>();
 builder.Services.AddSingleton<MultiplayerRoomService>();
 builder.Services.AddSingleton<IRoomMembershipService>(services => services.GetRequiredService<MultiplayerRoomService>());
 builder.Services.AddSingleton<ISeatAssignmentService>(services => services.GetRequiredService<MultiplayerRoomService>());
 builder.Services.AddSingleton<IMultiplayerGameService, MultiplayerGameService>();
+builder.Services
+    .AddOptions<TeamMatchAutomationOptions>()
+    .Bind(builder.Configuration.GetSection(TeamMatchAutomationOptions.SectionName))
+    .Validate(
+        options => options.MaximumActiveMatches is >= 1 and <= 1000
+            && options.WakeupQueueCapacity is >= 1 and <= 4096
+            && options.ActionsPerCycle is >= 1 and <= 128
+            && options.IdleScanMilliseconds is >= 10 and <= 60000
+            && options.InterActionDelayMilliseconds is >= 0 and <= 1000
+            && options.MaximumDecisionRetries is >= 0 and <= 20
+            && options.RetryDelayMilliseconds is >= 10 and <= 60000,
+        "TeamMatch automation bounds are invalid.")
+    .ValidateOnStart();
 builder.Services.AddSingleton<TeamMatchLobbyService>();
+builder.Services.AddSingleton<TeamMatchCoordinatedCreationService>();
+builder.Services.AddSingleton<TeamMatchCoordinatedAdmissionService>();
+builder.Services.AddSingleton<TeamMatchCoordinatedRotationService>();
+builder.Services.AddSingleton(services =>
+    new TeamMatchCoordinatedNamedInvitationService(
+        services.GetRequiredService<TeamMatchLobbyService>(),
+        services));
+builder.Services.AddSingleton<TeamMatchCoordinatedStartService>();
+builder.Services.AddSingleton<TeamMatchCoordinatedLifecycleService>();
+builder.Services.AddSingleton<Func<TeamMatchCoordinatedLifecycleService>>(
+    services => () =>
+        services.GetRequiredService<TeamMatchCoordinatedLifecycleService>());
+builder.Services.AddSingleton<Func<ILobbyInvitationRegistry>>(
+    services => () =>
+        services.GetRequiredService<ILobbyInvitationRegistry>());
+builder.Services.AddOptions<TeamMatchMaintenanceOptions>()
+    .Bind(builder.Configuration.GetSection(
+        TeamMatchMaintenanceOptions.SectionName))
+    .Validate(
+        options =>
+            options.Interval >= TimeSpan.FromSeconds(1)
+            && options.Interval <= TimeSpan.FromDays(1)
+            && options.BatchSize is >= 1 and <= 64,
+        "Team Match maintenance bounds are invalid.")
+    .ValidateOnStart();
+builder.Services.AddHostedService<TeamMatchMaintenanceService>();
+builder.Services.AddHostedService<TeamMatchBotAutomationService>();
 
 var app = builder.Build();
 
@@ -183,11 +291,59 @@ bool HybridRateLimitEnabled() =>
 bool IsTeamMatchEndpoint(HttpContext context) =>
     context.GetEndpoint()?.Metadata.GetMetadata<TeamMatchRateLimitMetadata>() is not null;
 app.UseCors();
+app.Use(async (context, next) =>
+{
+    var multiplayerV2 = context.Request.Path.StartsWithSegments(
+        "/api/multiplayer/v2/lobbies");
+    var teamMatchV2 = context.Request.Path.StartsWithSegments(
+        "/api/team-matches/v2");
+    if (multiplayerV2 || teamMatchV2)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers.Pragma = "no-cache";
+        var enabled = multiplayerV2
+            ? context.RequestServices.GetRequiredService<
+                Microsoft.Extensions.Options.IOptions<MultiplayerV2Options>>()
+                .Value.Enabled
+            : context.RequestServices.GetRequiredService<
+                Microsoft.Extensions.Options.IOptions<TeamMatchV2Options>>()
+                .Value.Enabled;
+        if (!enabled)
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+    }
+
+    await next();
+});
 app.UseWhen(
     context => HybridRateLimitEnabled() && IsTeamMatchEndpoint(context),
     branch => branch.UseMiddleware<HybridIpRateLimitMiddleware>());
 app.UseAuthentication();
 app.UseAuthorization();
+app.Use(async (context, next) =>
+{
+    var rate = context.GetEndpoint()?.Metadata.GetMetadata<MultiplayerV2RateMetadata>();
+    if (rate is not null)
+    {
+        var userId = context.User.FindFirst("sub")?.Value;
+        if (context.User.Identity?.IsAuthenticated != true || string.IsNullOrWhiteSpace(userId))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        var limiter = context.RequestServices.GetRequiredService<MultiplayerV2RateLimiter>();
+        if (!limiter.TryAcquire(rate.Kind, userId, context.Connection.RemoteIpAddress?.ToString(), out var retryAfter))
+        {
+            await RateLimitDiagnostics.RejectAsync(context, "multiplayer-v2", "redacted", retryAfter);
+            return;
+        }
+    }
+
+    await next();
+});
 app.UseWhen(
     _ => HybridRateLimitEnabled(),
     branch => branch.UseMiddleware<TeamMatchRateLimitMiddleware>());
@@ -199,6 +355,8 @@ app.UseStaticFiles();
 app.MapGet("/api/health", () => Results.Ok(new HealthResponse("ok")));
 app.MapGet("/api/bots", () => Results.Ok(BotProfiles.All));
 app.MapMultiplayerRoomEndpoints();
+app.MapMultiplayerV2LobbyEndpoints();
+app.MapTeamMatchV2LobbyEndpoints();
 app.MapTeamMatchLobbyEndpoints();
 app.MapTeamMatchHostEndpoints();
 app.MapHub<MultiplayerRealtimeHub>("/hubs/multiplayer", options =>
@@ -256,6 +414,20 @@ app.MapPost("/api/games/{gameId}/actions", async (string gameId, GameActionReque
 });
 
 app.Run();
+
+static bool V2InvitationConfigurationValid(IConfiguration configuration)
+{
+    var options = configuration.GetSection(LobbyInvitationOptions.SectionName).Get<LobbyInvitationOptions>() ?? new LobbyInvitationOptions();
+    try
+    {
+        _ = LobbyInvitationSettings.Create(options);
+        return true;
+    }
+    catch (LobbyInvitationConfigurationException)
+    {
+        return false;
+    }
+}
 
 public partial class Program
 {

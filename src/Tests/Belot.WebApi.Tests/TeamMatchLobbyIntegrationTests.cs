@@ -1,4 +1,4 @@
-namespace Belot.WebApi.Tests;
+﻿namespace Belot.WebApi.Tests;
 
 using System.Net;
 using System.Net.Http.Json;
@@ -6,6 +6,8 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 
 using Belot.Engine.Players;
+
+using Microsoft.Extensions.DependencyInjection;
 
 using Xunit;
 
@@ -25,6 +27,21 @@ public sealed class TeamMatchLobbyIntegrationTests : IDisposable
     private readonly HttpClient client;
 
     public TeamMatchLobbyIntegrationTests() => this.client = this.factory.CreateClient();
+
+    [Fact]
+    public async Task ExistingHttpCreateUsesLegacyTeamMatchLifecycle()
+    {
+        var host = Guid.NewGuid().ToString();
+        var (lobby, _) = await this.CreateAsync(host);
+
+        var cancelled = this.factory.Services
+            .GetRequiredService<TeamMatchLobbyService>()
+            .CancelForLifecycle(lobby.MatchId, host);
+
+        Assert.Equal(TeamMatchLobbyStatus.Conflict, cancelled.Status);
+        Assert.Contains("legacy", cancelled.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.False(lobby.IsStarted);
+    }
 
     [Fact]
     public async Task OrganizerCanChooseAnySeatAndConfigurationIsPrivate()
@@ -301,7 +318,7 @@ public sealed class TeamMatchLobbyIntegrationTests : IDisposable
     }
 
     [Fact]
-    public async Task UntilFinalAutonomousBotsMilestoneStartRejectsZeroHumanTable()
+    public async Task OrganizerCanStartWithOneHumanAndAnEntireBotTable()
     {
         var host = Guid.NewGuid().ToString();
         var (lobby, _) = await this.CreateAsync(host);
@@ -322,11 +339,10 @@ public sealed class TeamMatchLobbyIntegrationTests : IDisposable
         }
 
         using var start = await this.SendAsync(HttpMethod.Post, url + "/start", host);
-        Assert.Equal(HttpStatusCode.Conflict, start.StatusCode);
-        Assert.Contains("human is required at each table", await start.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(HttpStatusCode.OK, start.StatusCode);
         using var stateResponse = await this.SendAsync(HttpMethod.Get, url, host);
         var state = (await stateResponse.Content.ReadFromJsonAsync<TeamMatchLobbyDto>(JsonOptions))!;
-        Assert.False(state.IsStarted);
+        Assert.True(state.IsStarted);
         Assert.Equal(8, state.Seats.Count(seat => seat.IsOccupied));
     }
 

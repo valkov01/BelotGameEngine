@@ -91,6 +91,20 @@ internal sealed class TeamMatchCoreCoordinator
     public bool IsFinished => this.schedule.IsFinished;
 
     /// <summary>
+    /// Declares which seats of one table are not automatic bots (people, or empty seats awaiting
+    /// a replacement). The engine waits for such a seat's card even when it is the only legal
+    /// one, unless it is the seat's last card; bot seats keep playing forced cards by themselves.
+    /// Seats start unprotected, so call this whenever a table's roster changes.
+    /// </summary>
+    internal void SetHumanSeats(int table, PlayerPosition humanSeats)
+    {
+        lock (this.gate)
+        {
+            this.GetTable(table).SetHumanSeats(humanSeats);
+        }
+    }
+
+    /// <summary>
     /// Public-data-only comparison projection. Future REST/SignalR handlers MUST
     /// authenticate match membership first; the coordinator itself is internal.
     /// Barometer OFF hides all comparative results until the actual match ends.
@@ -176,6 +190,19 @@ internal sealed class TeamMatchCoreCoordinator
         lock (this.gate)
         {
             return this.GetCanonicalBoard(roundNumber).ToArray();
+        }
+    }
+
+    internal IReadOnlyList<BelotRoundRecord> GetRoundsForAudit(int table)
+    {
+        lock (this.gate)
+        {
+            if (!this.schedule.IsFinished)
+            {
+                throw new InvalidOperationException("The complete audit record is available after match completion.");
+            }
+
+            return this.GetTable(table).GetRecord().Rounds.ToArray();
         }
     }
 

@@ -33,6 +33,60 @@ The profiles match the app: Random is `RandomPlayer`, Beginner `DummyPlayer`, Sk
 `SmartPlayer`, Expert `ClaudePlayerProfiles.CreateExpert()`, and Master
 `ClaudePlayerProfiles.CreateHeuristic()`.
 
+### Version-2 multiplayer invitations
+
+These endpoints are separate from the legacy lobby API and disabled unless
+`Multiplayer:V2:Enabled` is true. Enabling them requires `Multiplayer:Maintenance:Enabled=true`
+and valid `LobbyInvitations:CurrentKeyId` and `LobbyInvitations:Keys:<id>` (base64 HMAC keys of
+at least 32 bytes). Keep old keys while their codes remain reserved or quarantined. Apply all
+multiplayer migrations when using PostgreSQL. Never put keys in source control or logs.
+
+All endpoints require a validated Supabase bearer token and send `Cache-Control: no-store`.
+`POST /api/multiplayer/v2/lobbies` creates a four-human lobby and returns `{ lobby, pin, linkToken }`
+with 201 and a member-only Location. The credentials are shown only on issuance; share them privately.
+`POST /api/multiplayer/v2/lobbies/redeem` accepts exactly one of `{"pin":"123456"}` or
+`{"linkToken":"..."}` and returns the lobby, including on repeated admission. It never accepts a
+room or seat selection. Invalid, expired and wrong-mode credentials return the same 404; a full
+lobby returns 409. `GET /api/multiplayer/v2/lobbies/{roomId}` returns 404 for nonmembers or missing
+lobbies. The lobby contains status, caller's host role, human display names (nullable), `isYou`,
+`isHost`, nullable absolute `seat`, `isReady`, bot seat/profile assignments, and the 24-hour
+waiting admission deadline `expiresAt`, and `isGameAvailable` (the game is in this process).
+It contains no account IDs or invitation credentials. Host role is independent of seat.
+
+Authenticated members poll the v2 GET while waiting; no waiting-lobby SignalR subscription is
+provided. The following POSTs under `/api/multiplayer/v2/lobbies/{roomId}` change the lobby:
+
+- `/seat`: `{"seat":"North"}` selects an absolute seat; `{"seat":null}` vacates it.
+- `/ready`: `{"isReady":true}` or `false`. A seated member must unready before changing seats.
+- `/bot`: host supplies `{"seat":"East","profileId":"random"}`; null removes the bot.
+- `/leave`: a guest leaves (204); the host must cancel instead.
+- `/cancel`: host cancels and revokes admission.
+- `/rotate`: host receives `{pin, linkToken}` only on successful invitation regeneration; old
+  credentials immediately stop working.
+- `/start`: host starts a complete, ready lobby with at least two humans. Returns
+  `{lobby, automationPending}`; retries return the already-started lobby. If automation is pending,
+  the start is committed and a member can call the existing gameplay automation resume endpoint.
+
+Nonmembers receive 404; non-host members receive 403 on host-only controls. Invalid inputs return
+400 and rule conflicts return 409. A started game's ID is the lobby ID; its existing seat-scoped
+game snapshot, action and game SignalR subscription endpoints are used unchanged. Games remain
+in-memory and can become unavailable after a restart.
+
+Mandatory process-local fixed-window limits apply before parsing/looking up credentials and are
+independent of the existing global limiter. Under `Multiplayer:V2`, defaults are
+`RedemptionUserPerMinute=5`, `RedemptionUserPerHour=30`, `RedemptionIpPerMinute=30`,
+`RedemptionIpPerHour=120`, with the same defaults for `CreationUserPerMinute`,
+`CreationUserPerHour`, `CreationIpPerMinute` and `CreationIpPerHour`. PIN and link requests share
+redemption budgets. All lobby controls share bounded mutation budgets
+`MutationUserPerMinute=60`, `MutationUserPerHour=600`, `MutationIpPerMinute=120`, and
+`MutationIpPerHour=1200`, including rotation. Each limit must be 1–10000; `MaximumPartitions` defaults to 10000 and must
+be 2–100000. At capacity, new partitions fail closed with 429 and `Retry-After`; idle partitions
+are removed at most once per minute after an hour of inactivity. Limits reset on
+restart and are not shared across instances; use a trusted shared edge/distributed limiter for
+multi-instance deployments. IP is the connection remote address, not client-supplied forwarding
+headers: configure trusted proxy handling at the deployment boundary or clients behind a proxy
+may share one budget. Avoid logging request bodies and response bodies at proxies and telemetry.
+
 ### Team Match public-event playback
 
 Authenticated Team Match members can fetch their current private seat snapshot and replay the
@@ -48,9 +102,11 @@ retained events; use the last observed `sequence` to continue. Cursors from one 
 used for the other table.
 
 The action body retains `expectedTableRevision`, `commandId`, and `action`, and accepts optional
-`afterSequence`. If omitted, a successful POST returns the events produced by that accepted
-action and its automatic bot continuation. If supplied, it returns events after that cursor.
-Retries of an accepted `commandId` remain conflicts and do not apply or publish the action again.
+`afterSequence`. A successful POST returns the events available when that accepted action
+commits. Bot decisions are processed asynchronously, so subsequent bot events may not be
+included in that response and clients must continue polling the cursor/snapshot GET. If
+`afterSequence` is supplied, the response returns events available after that cursor. Retries
+of an accepted `commandId` remain conflicts and do not apply or publish the action again.
 
 Both endpoints return the existing seat snapshot fields plus `lastEventSequence`,
 `snapshotRequired`, and `events`. If a cursor is ahead of the journal or its history has expired,
@@ -135,6 +191,120 @@ For an action, include the last processed sequence when you want the response to
 History is bounded per table to 512 events by default. `TeamMatch:PublicEventsPerTable` may be
 configured from 1 to 4096; changing retention affects only how far back clients can replay, not
 the current game state.
+
+### Autonomous Team Match tables
+
+A Team Match can start with one authenticated organizer and seven assigned bots. If either
+table has four bots, the server's single hosted automation pump advances that table without a
+client action or browser bot engine. Bot work is serialized with human actions, revisions and
+seat ownership; the worker calculates one decision from a seat-scoped view outside the state
+locks and commits only while the captured turn, profile, seat version and revision still match.
+
+The bounded defaults are explicit under `TeamMatch:Automation`:
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `MaximumActiveMatches` | 20 | Rejects additional starts while this many process-local matches are active. |
+| `WakeupQueueCapacity` | 64 | Bounds/coalesces automation wake signals; periodic scanning recovers dropped signals. |
+| `ActionsPerCycle` | 8 | Maximum decisions processed before the worker yields. |
+| `IdleScanMilliseconds` | 250 | Lost-wakeup guard and retry interval scan. |
+| `InterActionDelayMilliseconds` | 1 | Yields request-service capacity between accepted bot decisions. |
+| `MaximumDecisionRetries` | 3 | Failed decisions before the table requires explicit resume. |
+| `RetryDelayMilliseconds` | 250 | Initial retry delay, increased for subsequent retries. |
+
+These are server-resource controls, not game rules. Invalid values fail startup rather than
+silently changing bounds. A cancellation between bot calculation and commit discards the
+uncommitted decision; an accepted action and its revision/events remain committed together.
+The `/game/bots/resume` mutation remains authenticated and only reschedules pending automation.
+
+### Lobby invitation storage and HMAC keys
+
+The invitation registry follows the existing Multiplayer persistence selection: without
+`ConnectionStrings:Multiplayer` or `Multiplayer:PostgresConnectionString`, it uses process-local
+memory; when either connection string is configured, it uses the PostgreSQL registry and the same
+`NpgsqlDataSource` as Multiplayer. PostgreSQL deployments must have migration
+[`003_lobby_invitations.sql`](./Migrations/003_lobby_invitations.sql) applied manually to that
+database, after the `anon` and `authenticated` roles exist. Apply
+[`006_invitation_quarantine.sql`](./Migrations/006_invitation_quarantine.sql),
+[`007_prestart_start_attempt.sql`](./Migrations/007_prestart_start_attempt.sql),
+[`008_prestart_terminal_states.sql`](./Migrations/008_prestart_terminal_states.sql) and
+[`009_multiplayer_completion.sql`](./Migrations/009_multiplayer_completion.sql) before deploying
+this version as well. The application does not run or apply migrations automatically.
+All registry writers sharing a database must run a version that honors this migration's per-row
+quarantine before coordinated invitations are used; older writers do not enforce it.
+
+Configure `LobbyInvitations:CurrentKeyId` and a matching
+`LobbyInvitations:Keys:<key-id>` entry before resolving the registry. Each key value is base64
+encoding of at least 32 cryptographically random bytes; keep key material only in protected
+configuration or a secret manager, never in source control or logs. For example, the environment
+variable names are `LobbyInvitations__CurrentKeyId` and
+`LobbyInvitations__Keys__<key-id>`. Key IDs are immutable identifiers: never reuse an ID for
+different key material. All instances sharing the registry must have the same current key ID and
+the complete set of accepted keys. Coordinate rotation across instances: distribute the new key
+under a new ID to every instance, switch the current ID in a coordinated rollout, and retain every
+old key until no invitation issued under it is reserved or within its code-reuse quarantine.
+Removing a still-required key makes code resolution fail closed and blocks allocation. Missing
+invitation keys do not prevent the existing API from starting, but requesting the registry without
+valid keys fails closed; no default cryptographic key is supplied.
+
+Orphan cleanup is explicit through the registry and is not run automatically. Only call it after
+verifying that the specified process generation's process-local targets are truly gone; it releases
+only matching-mode invitations tagged with a different owner generation and never guesses that
+another live process is orphaned.
+
+### Classic Multiplayer prestart membership foundation
+
+Migration [`004_multiplayer_prestart_members.sql`](./Migrations/004_multiplayer_prestart_members.sql)
+adds version-2 prestart rooms and independent members with optional seats. Existing rooms remain
+version 1 and continue using their existing membership, invitation and start behavior. Version-2
+admission and seat changes are internal repository operations only: callers must validate identity
+and invitation authorization before admission. No public admission, bot-management, version-2
+start endpoint or invitation-redemption endpoint is provided yet. Migration
+[`005_multiplayer_prestart_bots.sql`](./Migrations/005_multiplayer_prestart_bots.sql) adds explicit
+bot assignment for every seat, including South. Only the host can manage bots or start; every seat
+must be occupied, at least two humans must be present, and every admitted human must be seated and
+ready. Version-1 automatic bot filling is unchanged. Apply migrations manually in order only to an
+authorized database; the API does not run them. Game state remains in-memory and is lost on restart.
+An interrupted version-2 start may leave the persisted lobby in `Starting`; do not automatically
+reopen it while another process could still be starting the game.
+Both providers have an internal credential-redemption primitive for authenticated server callers.
+PostgreSQL takes the invitation advisory lock before the room lock and commits membership in the
+same transaction; the in-memory provider takes the registry lock before the room lock and holds
+both through membership publication. Both revalidate the credential after waiting for the room.
+This is not a public endpoint or complete invitation lifecycle integration; callers must not use a
+separately resolved credential as admission authorization.
+Authenticated server callers may explicitly remove their own guest membership from a waiting
+version-2 room, whether seated or ready. The host must cancel instead. Departure frees the seat
+and membership capacity without adding a bot or changing the invitation; a guest may rejoin using
+the same valid invitation. Callers must supply the verified caller's identity, never a target
+chosen by the client. Refresh and disconnect do not remove membership. This operation is internal;
+there is no public departure endpoint.
+Internal coordinated creation publishes a version-2 room and its invitation together; host-only
+rotation requires the room to remain waiting. Admission ends 24 hours after room creation, including
+after rotation. The code remains reserved until released, with a 10-minute quarantine after release.
+This per-invitation policy is independent of the standalone registry's configured lifetimes and
+quarantine. PostgreSQL uses one transaction with the invitation advisory lock before the room lock;
+in-memory operations hold the registry lock before the room lock. Coordinated start validates the
+host, admission deadline, reservation, readiness and seats before marking the room `Starting` with
+an attempt token. Engine initialization occurs outside storage locks. On success a second coordinated
+transition closes admission and marks the room `Started` together; on failure only the owning attempt
+may restore `WaitingForPlayers`. The code stays reserved during gameplay. An interrupted attempt is
+not reopened automatically. Seat, readiness, bot and departure mutations are rejected at the
+24-hour deadline even before cleanup. Internal host cancellation and expiration cleanup close
+only waiting version-2 lobbies and release their invitations with the 10-minute quarantine starting
+at release. Starting and started lobbies are never expired by cleanup.
+When the engine finishes a version-2 match, reservation release and its idempotency marker are
+coordinated under the same lock order. A failed release is logged and retried on subsequent
+authenticated game requests; accepted actions and final snapshots remain available, and unresolved
+games are not evicted.
+
+Automatic maintenance is opt-in via `Multiplayer:Maintenance:Enabled` (default `false`).
+`Multiplayer:Maintenance:Interval` defaults to `00:01:00` and must be between one second and one day;
+`Multiplayer:Maintenance:BatchSize` defaults to 32 and must be between 1 and 1000. Each non-overlapping
+cycle expires up to that many waiting lobbies and considers up to that many pending game releases,
+rotating through candidates even when a release fails or a game is busy. When disabled, the worker
+does not resolve invitation credentials or access storage. The worker cannot recover in-memory matches
+lost across process restarts. Active-game cancellation remains unimplemented.
 
 ### Example requests
 
@@ -338,5 +508,7 @@ The image uses the .NET 10 SDK to publish and the .NET 10 ASP.NET runtime to ser
 `0.0.0.0:10000`, the Render web-service port. On Render, create a Docker web service from this
 repository and use the root `Dockerfile`. The service stores games only in process memory;
 **all active games are lost when the service restarts or a Render Free instance sleeps/restarts**.
-Use a persistent/shared store before scaling to multiple instances or requiring games to survive
+Autonomous Team Match processing does not add persistence or a separate worker. Do not treat
+the capacity defaults as Render Free capacity proof. Use a persistent/shared store and
+single-writer coordination before scaling to multiple instances or requiring games to survive
 restarts.

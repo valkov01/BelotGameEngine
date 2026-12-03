@@ -34,7 +34,7 @@
 
         private readonly int hangingPoints;
 
-        private readonly PlayerPosition manualCardPlaySeats;
+        private readonly CardPlaySeats cardPlaySeats;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="Round"/> class and deals: the deck is
@@ -51,7 +51,7 @@
             int eastWestPoints,
             int hangingPoints,
             bool recordDeal = false,
-            PlayerPosition manualCardPlaySeats = PlayerPosition.Unknown,
+            CardPlaySeats cardPlaySeats = null,
             IReadOnlyList<Card> predeterminedDealOrder = null)
         {
             this.observers = observers;
@@ -62,7 +62,7 @@
             this.southNorthPoints = southNorthPoints;
             this.eastWestPoints = eastWestPoints;
             this.hangingPoints = hangingPoints;
-            this.manualCardPlaySeats = manualCardPlaySeats;
+            this.cardPlaySeats = cardPlaySeats;
 
             if (predeterminedDealOrder == null)
             {
@@ -172,7 +172,7 @@
                 this.Auction.Bids,
                 contract,
                 this.hangingPoints,
-                this.manualCardPlaySeats);
+                this.cardPlaySeats);
             this.AfterPlay();
         }
 

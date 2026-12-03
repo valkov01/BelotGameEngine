@@ -102,6 +102,42 @@
         }
 
         [Fact]
+        public void PassedOutDealHasAnExplicitZeroBreakdown()
+        {
+            var match = new BelotMatch(
+                new BelotMatchOptions
+                {
+                    ManualRoundProgression = true,
+                    Random = new Random(9),
+                });
+            match.Start();
+
+            for (var i = 0; i < 4; i++)
+            {
+                Assert.Equal(BelotDecision.Bid, match.Decision);
+                Assert.Equal(BelotActResult.Ok, match.Act(match.ToMove, BelotAction.Bid(BidType.Pass)));
+            }
+
+            Assert.True(match.IsAwaitingRoundAdvance);
+            var summary = Assert.Single(match.GetView(PlayerPosition.South).PreviousRounds);
+            Assert.Equal(BidType.Pass, summary.Contract.Type);
+            Assert.Equal(RoundContractOutcome.PassedOut, summary.ContractOutcome);
+            Assert.Empty(summary.Announces);
+            Assert.Empty(summary.Tricks);
+            Assert.Equal(0, summary.SouthNorthAnnouncePoints);
+            Assert.Equal(0, summary.EastWestAnnouncePoints);
+            Assert.Equal(0, summary.SouthNorthTrickPoints);
+            Assert.Equal(0, summary.EastWestTrickPoints);
+            Assert.Equal(0, summary.SouthNorthCapotPoints);
+            Assert.Equal(0, summary.EastWestCapotPoints);
+            Assert.Equal(0, summary.SouthNorthTotalInRoundPoints);
+            Assert.Equal(0, summary.EastWestTotalInRoundPoints);
+            Assert.Equal(0, summary.SouthNorthPoints);
+            Assert.Equal(0, summary.EastWestPoints);
+            Assert.Equal(0, summary.HangingPoints);
+        }
+
+        [Fact]
         public void StopEndsTheMatchAndTheRecordKeepsTheUnfinishedDeal()
         {
             var players = Players(5);

@@ -8,11 +8,17 @@ using Belot.Engine.Players;
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed class PostgresMultiplayerRoomRepository : IMultiplayerRoomRepository
+internal sealed partial class PostgresMultiplayerRoomRepository : IMultiplayerRoomRepository, IMultiplayerPrestartRepository
 {
     private readonly NpgsqlDataSource dataSource;
 
-    public PostgresMultiplayerRoomRepository(NpgsqlDataSource dataSource) => this.dataSource = dataSource;
+    private readonly TimeProvider timeProvider;
+
+    public PostgresMultiplayerRoomRepository(NpgsqlDataSource dataSource, TimeProvider? timeProvider = null)
+    {
+        this.dataSource = dataSource;
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+    }
 
     public async ValueTask<MultiplayerRoom> CreateAsync(
         string hostUserId,
@@ -77,7 +83,16 @@ internal sealed class PostgresMultiplayerRoomRepository : IMultiplayerRoomReposi
     public async ValueTask<MultiplayerRoom?> FindAsync(string roomId, CancellationToken cancellationToken)
     {
         await using var connection = await this.dataSource.OpenConnectionAsync(cancellationToken);
-        return await ReadRoomAsync(connection, transaction: null, roomId, cancellationToken);
+        var room = await ReadRoomAsync(connection, transaction: null, roomId, cancellationToken);
+        if (room is not null)
+        {
+            return room;
+        }
+
+        var prestart = await ReadPrestartAsync(connection, transaction: null, roomId, cancellationToken);
+        return prestart?.Status == MultiplayerRoomStatus.Started
+            ? MultiplayerPrestartRules.ToGameplayRoom(prestart)
+            : null;
     }
 
     public async ValueTask<RoomMembership?> FindMembershipAsync(
@@ -342,7 +357,7 @@ internal sealed class PostgresMultiplayerRoomRepository : IMultiplayerRoomReposi
         await using var command = new NpgsqlCommand(
             """
             SELECT host_user_id, status, maximum_human_players, invitation_code_hash
-            FROM multiplayer_rooms WHERE room_id = @room_id FOR UPDATE;
+            FROM multiplayer_rooms WHERE room_id = @room_id AND invitation_code_hash IS NOT NULL FOR UPDATE;
             """,
             connection,
             transaction);

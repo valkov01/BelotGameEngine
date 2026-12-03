@@ -61,7 +61,7 @@ public sealed record CardDto(string Suit, string Type)
 
 public sealed record BidDto(string Seat, string Type);
 
-public sealed record AnnounceDto(string Seat, string Type, CardDto? Card, bool? IsScored);
+public sealed record AnnounceDto(string Seat, string Type, CardDto? Card, bool? IsScored, int? ScoredPoints = null);
 
 public sealed record PlayedCardDto(string Seat, CardDto Card, bool Belote);
 
@@ -77,7 +77,14 @@ public sealed record RoundSummaryDto(
     int HangingPoints,
     IReadOnlyList<BidDto> Bids,
     IReadOnlyList<AnnounceDto> Announces,
-    IReadOnlyList<TrickDto> Tricks);
+    IReadOnlyList<TrickDto> Tricks,
+    string ContractOutcome = "PassedOut",
+    int SouthNorthAnnouncePoints = 0,
+    int EastWestAnnouncePoints = 0,
+    int SouthNorthTrickPoints = 0,
+    int EastWestTrickPoints = 0,
+    int SouthNorthCapotPoints = 0,
+    int EastWestCapotPoints = 0);
 
 public sealed record GameStateDto(
     string GameId,
@@ -165,7 +172,12 @@ internal static class ApiMapper
     public static BidDto ToBid(Bid bid) => new(bid.Player.ToString(), bid.Type.ToString());
 
     public static AnnounceDto ToAnnounce(BelotAnnounce announce) =>
-        new(announce.Player.ToString(), announce.Type.ToString(), announce.Card is null ? null : CardDto.From(announce.Card), announce.IsScored);
+        new(
+            announce.Player.ToString(),
+            announce.Type.ToString(),
+            announce.Card is null ? null : CardDto.From(announce.Card),
+            announce.IsScored,
+            announce.ScoredPoints);
 
     public static PlayedCardDto ToPlayedCard(BelotPlayedCard card) => new(card.Player.ToString(), CardDto.From(card.Card), card.Belote);
 
@@ -182,7 +194,14 @@ internal static class ApiMapper
             round.HangingPoints,
             round.Bids.Select(ToBid).ToArray(),
             round.Announces.Select(ToAnnounce).ToArray(),
-            round.Tricks.Select(ToTrick).ToArray());
+            round.Tricks.Select(ToTrick).ToArray(),
+            round.ContractOutcome.ToString(),
+            round.SouthNorthAnnouncePoints,
+            round.EastWestAnnouncePoints,
+            round.SouthNorthTrickPoints,
+            round.EastWestTrickPoints,
+            round.SouthNorthCapotPoints,
+            round.EastWestCapotPoints);
 
     private static IReadOnlyList<string> ExpandBids(BidType bids)
     {

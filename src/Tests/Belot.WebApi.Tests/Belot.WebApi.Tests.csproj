@@ -34,4 +34,16 @@
     <ProjectReference Include="..\..\Belot.WebApi\Belot.WebApi.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="..\..\Belot.WebApi\Migrations\001_multiplayer_lobbies.sql" Link="Migrations\001_multiplayer_lobbies.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\002_multiplayer_starting.sql" Link="Migrations\002_multiplayer_starting.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\003_lobby_invitations.sql" Link="Migrations\003_lobby_invitations.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\004_multiplayer_prestart_members.sql" Link="Migrations\004_multiplayer_prestart_members.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\005_multiplayer_prestart_bots.sql" Link="Migrations\005_multiplayer_prestart_bots.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\006_invitation_quarantine.sql" Link="Migrations\006_invitation_quarantine.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\007_prestart_start_attempt.sql" Link="Migrations\007_prestart_start_attempt.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\008_prestart_terminal_states.sql" Link="Migrations\008_prestart_terminal_states.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\Belot.WebApi\Migrations\009_multiplayer_completion.sql" Link="Migrations\009_multiplayer_completion.sql" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
