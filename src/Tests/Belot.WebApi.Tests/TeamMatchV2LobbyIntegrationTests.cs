@@ -1405,8 +1405,26 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                         var postgres = builder.ConnectionString;
                         services.RemoveAll<NpgsqlDataSource>();
                         services.RemoveAll<ILobbyInvitationRegistry>();
+                        services.RemoveAll<
+                            IMultiplayerRoomRepository>();
+                        services.RemoveAll<
+                            IMultiplayerPrestartRepository>();
+                        services.RemoveAll<
+                            InMemoryMultiplayerRoomRepository>();
+                        services.RemoveAll<
+                            PostgresMultiplayerRoomRepository>();
                         services.AddSingleton(
                             _ => NpgsqlDataSource.Create(postgres));
+                        services.AddSingleton<
+                            PostgresMultiplayerRoomRepository>();
+                        services.AddSingleton<
+                            IMultiplayerRoomRepository>(
+                            provider => provider.GetRequiredService<
+                                PostgresMultiplayerRoomRepository>());
+                        services.AddSingleton<
+                            IMultiplayerPrestartRepository>(
+                            provider => provider.GetRequiredService<
+                                PostgresMultiplayerRoomRepository>());
                         services.AddSingleton<ILobbyInvitationRegistry>(
                             provider =>
                             {
@@ -1473,6 +1491,9 @@ public sealed class TeamMatchV2LobbyIntegrationTests
                     BasePath + "/" + matchId)).StatusCode);
             Assert.IsType<PostgresLobbyInvitationRegistry>(
                 factory.Services.GetRequiredService<ILobbyInvitationRegistry>());
+            Assert.IsType<PostgresMultiplayerRoomRepository>(
+                factory.Services.GetRequiredService<
+                    IMultiplayerPrestartRepository>());
             var postgresPath = BasePath + "/" + matchId;
             Assert.Equal(
                 HttpStatusCode.OK,
