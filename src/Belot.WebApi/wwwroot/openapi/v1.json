@@ -491,6 +491,68 @@
         }
       }
     },
+    "/api/team-matches/v2": {
+      "post": {
+        "operationId": "createTeamMatchV2Lobby",
+        "summary": "Create a registry-managed Team Match V2 lobby",
+        "description": "Disabled by default. Credentials are returned only to the authenticated host, and Team Match maintenance must be enabled.",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateTeamMatchRequest" } } } },
+        "responses": {
+          "201": { "description": "Created.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateTeamMatchV2Response" } } } },
+          "400": { "description": "Invalid match settings." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled." },
+          "429": { "$ref": "#/components/responses/RateLimited" },
+          "503": { "description": "Invitation allocation unavailable." }
+        }
+      }
+    },
+    "/api/team-matches/v2/invitations/preview": {
+      "post": {
+        "operationId": "previewTeamMatchV2Invitation",
+        "summary": "Preview selectable Team Match seats",
+        "description": "Credentials are accepted only in the request body. PIN and link-token guesses share one V2 budget across both game modes.",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2InvitationRequest" } } } },
+        "responses": {
+          "200": { "description": "Minimal preview without member identities.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2InvitationPreviewResponse" } } } },
+          "400": { "description": "Supply exactly one credential." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, or invitation unavailable." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/invitations/redeem": {
+      "post": {
+        "operationId": "redeemTeamMatchV2Invitation",
+        "summary": "Admit to a selected Team Match table and seat",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2AdmissionRequest" } } } },
+        "responses": {
+          "200": { "description": "Admitted, or already a member.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "400": { "description": "Invalid credential selection or seat address." },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, or invitation unavailable." },
+          "409": { "description": "Selected seat unavailable." },
+          "429": { "$ref": "#/components/responses/RateLimited" }
+        }
+      }
+    },
+    "/api/team-matches/v2/{matchId}": {
+      "get": {
+        "operationId": "getTeamMatchV2Lobby",
+        "summary": "Read a Team Match V2 lobby as a member",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [{ "name": "matchId", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Member-scoped lobby.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "Feature disabled, match missing or caller not a member." }
+        }
+      }
+    },
     "/api/multiplayer/lobbies": {
       "post": {
         "operationId": "createMultiplayerLobby",
@@ -877,6 +939,99 @@
       }
     },
     "schemas": {
+      "CreateTeamMatchRequest": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "nullable": true },
+          "description": { "type": "string", "nullable": true },
+          "team1Name": { "type": "string", "nullable": true },
+          "team2Name": { "type": "string", "nullable": true },
+          "scheduledDeals": { "type": "integer", "default": 4 },
+          "barometerEnabled": { "type": "boolean", "default": true },
+          "organizerTable": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
+          "organizerSeat": { "type": "string", "enum": ["South", "East", "North", "West"], "default": "South" }
+        }
+      },
+      "TeamMatchV2InvitationRequest": {
+        "type": "object",
+        "description": "Supply exactly one credential in the body. Credentials are never accepted in URLs.",
+        "properties": {
+          "pin": { "type": "string", "nullable": true },
+          "linkToken": { "type": "string", "nullable": true }
+        }
+      },
+      "TeamMatchV2AdmissionRequest": {
+        "allOf": [
+          { "$ref": "#/components/schemas/TeamMatchV2InvitationRequest" },
+          {
+            "type": "object",
+            "required": ["table", "seat"],
+            "properties": {
+              "table": { "type": "integer", "minimum": 1, "maximum": 2 },
+              "seat": { "type": "string", "enum": ["South", "East", "North", "West"] }
+            }
+          }
+        ]
+      },
+      "CreateTeamMatchV2Response": {
+        "type": "object",
+        "required": ["lobby", "pin", "linkToken"],
+        "properties": {
+          "lobby": { "$ref": "#/components/schemas/TeamMatchV2LobbyResponse" },
+          "pin": { "type": "string" },
+          "linkToken": { "type": "string" }
+        }
+      },
+      "TeamMatchV2SeatAddressResponse": {
+        "type": "object",
+        "required": ["table", "seat"],
+        "properties": {
+          "table": { "type": "integer" },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] }
+        }
+      },
+      "TeamMatchV2InvitationPreviewResponse": {
+        "type": "object",
+        "required": ["matchId", "selectableSeats", "yourReservation", "yourSeat"],
+        "properties": {
+          "matchId": { "type": "string" },
+          "selectableSeats": { "type": "array", "items": { "$ref": "#/components/schemas/TeamMatchV2SeatAddressResponse" } },
+          "yourReservation": { "allOf": [{ "$ref": "#/components/schemas/TeamMatchV2SeatAddressResponse" }], "nullable": true },
+          "yourSeat": { "allOf": [{ "$ref": "#/components/schemas/TeamMatchV2SeatAddressResponse" }], "nullable": true }
+        }
+      },
+      "TeamMatchV2SeatResponse": {
+        "type": "object",
+        "required": ["table", "seat", "teamNumber", "isOccupied", "isHost", "isYou", "isReserved", "reservedForYou", "botProfileId", "displayName"],
+        "properties": {
+          "table": { "type": "integer" },
+          "seat": { "type": "string", "enum": ["South", "East", "North", "West"] },
+          "teamNumber": { "type": "integer" },
+          "isOccupied": { "type": "boolean" },
+          "isHost": { "type": "boolean" },
+          "isYou": { "type": "boolean" },
+          "isReserved": { "type": "boolean" },
+          "reservedForYou": { "type": "boolean" },
+          "botProfileId": { "type": "string", "nullable": true },
+          "displayName": { "type": "string", "nullable": true }
+        }
+      },
+      "TeamMatchV2LobbyResponse": {
+        "type": "object",
+        "required": ["matchId", "name", "team1Name", "team2Name", "scheduledDeals", "barometerEnabled", "isStarted", "yourSeat", "seats"],
+        "properties": {
+          "matchId": { "type": "string" },
+          "name": { "type": "string" },
+          "description": { "type": "string", "nullable": true },
+          "team1Name": { "type": "string" },
+          "team2Name": { "type": "string" },
+          "scheduledDeals": { "type": "integer" },
+          "barometerEnabled": { "type": "boolean" },
+          "isStarted": { "type": "boolean" },
+          "yourSeat": { "$ref": "#/components/schemas/TeamMatchV2SeatAddressResponse" },
+          "seats": { "type": "array", "items": { "$ref": "#/components/schemas/TeamMatchV2SeatResponse" } }
+        }
+      },
       "RedeemMultiplayerV2InvitationRequest": {
         "type": "object",
         "description": "Supply exactly one non-null credential. Credentials are not trimmed.",

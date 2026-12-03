@@ -65,6 +65,71 @@ public sealed record MultiplayerV2InvitationResponse(string Pin, string LinkToke
 /// <summary>Started lobby and whether initial bot automation needs recovery.</summary>
 public sealed record MultiplayerV2StartResponse(MultiplayerV2LobbyResponse Lobby, bool AutomationPending);
 
+/// <summary>One safe Team Match seat address.</summary>
+public sealed record TeamMatchV2SeatAddressResponse(int Table, PlayerPosition Seat);
+
+/// <summary>Minimal seat information available before Team Match admission.</summary>
+public sealed record TeamMatchV2InvitationPreviewResponse(
+    string MatchId,
+    IReadOnlyList<TeamMatchV2SeatAddressResponse> SelectableSeats,
+    TeamMatchV2SeatAddressResponse? YourReservation,
+    TeamMatchV2SeatAddressResponse? YourSeat);
+
+/// <summary>One safe Team Match seat projection.</summary>
+public sealed record TeamMatchV2SeatResponse(
+    int Table,
+    PlayerPosition Seat,
+    int TeamNumber,
+    bool IsOccupied,
+    bool IsHost,
+    bool IsYou,
+    bool IsReserved,
+    bool ReservedForYou,
+    string? BotProfileId,
+    string? DisplayName);
+
+/// <summary>Team Match lobby information visible to an admitted member.</summary>
+public sealed record TeamMatchV2LobbyResponse(
+    string MatchId,
+    string Name,
+    string? Description,
+    string Team1Name,
+    string Team2Name,
+    int ScheduledDeals,
+    bool BarometerEnabled,
+    bool IsStarted,
+    TeamMatchV2SeatAddressResponse YourSeat,
+    IReadOnlyList<TeamMatchV2SeatResponse> Seats);
+
+/// <summary>Newly created Team Match and its one-time invitation credentials.</summary>
+public sealed record CreateTeamMatchV2Response(
+    TeamMatchV2LobbyResponse Lobby,
+    string Pin,
+    string LinkToken)
+{
+    public override string ToString() => nameof(CreateTeamMatchV2Response);
+}
+
+/// <summary>Exactly one Team Match invitation credential, sent only in a request body.</summary>
+public sealed record TeamMatchV2InvitationRequest(string? Pin, string? LinkToken)
+{
+    public override string ToString() => nameof(TeamMatchV2InvitationRequest);
+}
+
+/// <summary>Credential and selected Team Match table/seat for admission.</summary>
+public sealed class TeamMatchV2AdmissionRequest
+{
+    public string? Pin { get; init; }
+
+    public string? LinkToken { get; init; }
+
+    public int? Table { get; init; }
+
+    public PlayerPosition? Seat { get; init; }
+
+    public override string ToString() => nameof(TeamMatchV2AdmissionRequest);
+}
+
 internal sealed class MultiplayerV2Options
 {
     public const string SectionName = "Multiplayer:V2";
@@ -105,6 +170,13 @@ internal sealed class MultiplayerV2Options
         && this.MaximumPartitions is >= 2 and <= 100000;
 }
 
+internal sealed class TeamMatchV2Options
+{
+    public const string SectionName = "TeamMatch:V2";
+
+    public bool Enabled { get; set; }
+}
+
 internal enum MultiplayerV2RateKind
 {
     Create,
@@ -113,6 +185,284 @@ internal enum MultiplayerV2RateKind
 }
 
 internal sealed record MultiplayerV2RateMetadata(MultiplayerV2RateKind Kind);
+
+internal static class TeamMatchV2LobbyEndpoints
+{
+    public static void MapTeamMatchV2LobbyEndpoints(this IEndpointRouteBuilder endpoints)
+    {
+        Map(endpoints.MapGroup("/api/team-matches/v2")
+            .RequireAuthorization("Multiplayer"));
+        Map(endpoints.MapGroup("/api/team-matches/v2/lobbies")
+            .RequireAuthorization("Multiplayer"));
+    }
+
+    private static void Map(RouteGroupBuilder group)
+    {
+        group.MapPost("/", CreateAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(MultiplayerV2RateKind.Create))
+            .WithSummary("Create a registry-managed Team Match lobby")
+            .Produces<CreateTeamMatchV2Response>(201)
+            .Produces(400).Produces(401).Produces(429).Produces(503);
+        group.MapPost("/invitations/preview", PreviewAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(MultiplayerV2RateKind.Redeem))
+            .WithSummary("Preview selectable seats with a PIN or link token")
+            .Produces<TeamMatchV2InvitationPreviewResponse>()
+            .Produces(400).Produces(401).Produces(404).Produces(429);
+        group.MapPost("/invitations/redeem", RedeemAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(MultiplayerV2RateKind.Redeem))
+            .WithSummary("Admit to a selected Team Match table and seat")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(400).Produces(401).Produces(404).Produces(409).Produces(429);
+        group.MapPost("/invitations/admit", RedeemAsync)
+            .WithMetadata(new MultiplayerV2RateMetadata(MultiplayerV2RateKind.Redeem))
+            .WithSummary("Admit to a selected Team Match table and seat")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(400).Produces(401).Produces(404).Produces(409).Produces(429);
+        group.MapGet("/{matchId}", GetAsync)
+            .WithSummary("Get a member-scoped Team Match lobby")
+            .Produces<TeamMatchV2LobbyResponse>()
+            .Produces(401).Produces(404);
+    }
+
+    private static async Task<IResult> CreateAsync(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] CreateTeamMatchRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchCoordinatedCreationService creation,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var result = await creation.CreateAsync(
+            UserId(caller),
+            request ?? new CreateTeamMatchRequest(),
+            cancellationToken);
+        return result.Status switch
+        {
+            TeamMatchCreationStatus.Success when
+                result.Invitation is { IsIssued: true } issued =>
+                    Results.Created(
+                        $"/api/team-matches/v2/{result.Lobby!.MatchId}",
+                        new CreateTeamMatchV2Response(
+                            await ProjectAsync(
+                                result.Lobby,
+                                caller,
+                                rooms,
+                                names,
+                                cancellationToken),
+                            issued.Code!,
+                            issued.LinkToken!)),
+            TeamMatchCreationStatus.Invalid =>
+                Results.BadRequest(new ApiError(
+                    result.Error ?? "Invalid Team Match request.")),
+            TeamMatchCreationStatus.AllocationFailed =>
+                Results.StatusCode(StatusCodes.Status503ServiceUnavailable),
+            _ => throw new InvalidOperationException(
+                "Unexpected coordinated Team Match creation result."),
+        };
+    }
+
+    private static async Task<IResult> PreviewAsync(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)]
+        TeamMatchV2InvitationRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchCoordinatedAdmissionService admission,
+        CancellationToken cancellationToken)
+    {
+        var credential = ValidateCredential(request);
+        if (credential.Error is not null)
+        {
+            return credential.Error;
+        }
+
+        var result = await admission.PreviewAsync(
+            UserId(caller),
+            credential.Value,
+            credential.IsCode,
+            cancellationToken);
+        return AdmissionPreviewResult(result);
+    }
+
+    private static async Task<IResult> RedeemAsync(
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)]
+        TeamMatchV2AdmissionRequest? request,
+        ClaimsPrincipal caller,
+        TeamMatchCoordinatedAdmissionService admission,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var credential = request is null
+            ? (Value: null, IsCode: false, Error: Results.BadRequest(
+                new ApiError("Provide exactly one invitation credential.")))
+            : ValidateCredential(
+                new TeamMatchV2InvitationRequest(request.Pin, request.LinkToken));
+        if (credential.Error is not null)
+        {
+            return credential.Error;
+        }
+
+        if (request!.Table is null
+            || request.Seat is null
+            || !TeamMatchLobbyService.IsValidSeat(
+                request.Table.Value,
+                request.Seat.Value))
+        {
+            return Results.BadRequest(new ApiError(
+                "Choose a valid table and compass seat."));
+        }
+
+        var result = await admission.AdmitAsync(
+            UserId(caller),
+            credential.Value,
+            credential.IsCode,
+            request.Table.Value,
+            request.Seat.Value,
+            cancellationToken);
+        if (result.Status != TeamMatchInvitationAdmissionStatus.Success)
+        {
+            return AdmissionResult(result);
+        }
+
+        var lobby = rooms.Get(
+            result.Preview!.MatchId,
+            UserId(caller));
+        if (lobby.Status != TeamMatchLobbyStatus.Success)
+        {
+            throw new InvalidOperationException(
+                "An admitted Team Match member could not read the lobby.");
+        }
+
+        return Results.Ok(await ProjectAsync(
+            lobby.Lobby!,
+            caller,
+            rooms,
+            names,
+            cancellationToken));
+    }
+
+    private static async Task<IResult> GetAsync(
+        string matchId,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider names,
+        CancellationToken cancellationToken)
+    {
+        var result = rooms.Get(matchId, UserId(caller));
+        return result.Status == TeamMatchLobbyStatus.Success
+            ? Results.Ok(await ProjectAsync(
+                result.Lobby!,
+                caller,
+                rooms,
+                names,
+                cancellationToken))
+            : Results.NotFound(new ApiError("Team Match not found."));
+    }
+
+    private static IResult AdmissionPreviewResult(
+        TeamMatchInvitationAdmissionResult result) =>
+        result.Status == TeamMatchInvitationAdmissionStatus.Success
+            ? Results.Ok(Project(result.Preview!))
+            : AdmissionResult(result);
+
+    private static IResult AdmissionResult(
+        TeamMatchInvitationAdmissionResult result) =>
+        result.Status switch
+        {
+            TeamMatchInvitationAdmissionStatus.Invalid =>
+                Results.BadRequest(new ApiError(
+                    "Choose a valid table and compass seat.")),
+            TeamMatchInvitationAdmissionStatus.NotFound =>
+                Results.NotFound(new ApiError(
+                    "Team Match invitation unavailable.")),
+            TeamMatchInvitationAdmissionStatus.Conflict =>
+                Results.Conflict(new ApiError(
+                    "The selected Team Match seat is unavailable.")),
+            _ => throw new InvalidOperationException(
+                "Unexpected Team Match invitation admission result."),
+        };
+
+    private static TeamMatchV2InvitationPreviewResponse Project(
+        TeamMatchSeatPreview preview) =>
+        new(
+            preview.MatchId,
+            preview.SelectableSeats.Select(Project).ToArray(),
+            preview.YourReservation is null
+                ? null
+                : Project(preview.YourReservation),
+            preview.YourSeat is null ? null : Project(preview.YourSeat));
+
+    private static TeamMatchV2SeatAddressResponse Project(
+        TeamMatchSeatAddress address) =>
+        new(address.Table, address.Seat);
+
+    private static async Task<TeamMatchV2LobbyResponse> ProjectAsync(
+        TeamMatchLobbyDto lobby,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms,
+        IProfileDisplayNameProvider profiles,
+        CancellationToken cancellationToken)
+    {
+        var owners = rooms.GetMemberOwnerIds(lobby.MatchId, UserId(caller));
+        var resolved = owners is { Count: > 0 }
+            ? await profiles.ResolveAsync(
+                owners.Values.Distinct(StringComparer.Ordinal).ToArray(),
+                cancellationToken)
+            : new Dictionary<string, string?>(StringComparer.Ordinal);
+        var seats = lobby.Seats.Select(seat =>
+        {
+            string? ownerId = null;
+            var ownerFound = owners?.TryGetValue(
+                (seat.Table, seat.Seat),
+                out ownerId) == true;
+            return new TeamMatchV2SeatResponse(
+                seat.Table,
+                seat.Seat,
+                seat.TeamNumber,
+                seat.IsOccupied,
+                seat.IsHost,
+                seat.IsYou,
+                seat.IsReserved,
+                seat.ReservedForYou,
+                seat.BotProfileId,
+                ownerFound && resolved.TryGetValue(ownerId!, out var displayName)
+                    ? displayName
+                    : seat.DisplayName);
+        }).ToArray();
+        return new TeamMatchV2LobbyResponse(
+            lobby.MatchId,
+            lobby.Name,
+            lobby.Description,
+            lobby.Team1Name,
+            lobby.Team2Name,
+            lobby.ScheduledDeals,
+            lobby.BarometerEnabled,
+            lobby.IsStarted,
+            Project(lobby.YourSeat),
+            seats);
+    }
+
+    private static (
+        string? Value,
+        bool IsCode,
+        IResult? Error)
+        ValidateCredential(TeamMatchV2InvitationRequest? request)
+    {
+        if (request is null
+            || string.IsNullOrWhiteSpace(request.Pin)
+                == string.IsNullOrWhiteSpace(request.LinkToken))
+        {
+            return (null, false, Results.BadRequest(new ApiError(
+                "Provide exactly one invitation credential.")));
+        }
+
+        return request.Pin is not null
+            ? (request.Pin, true, null)
+            : (request.LinkToken, false, null);
+    }
+
+    private static string UserId(ClaimsPrincipal caller) =>
+        caller.FindFirst("sub")!.Value;
+}
 
 internal static class MultiplayerV2LobbyEndpoints
 {

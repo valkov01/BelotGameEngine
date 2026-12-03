@@ -179,6 +179,17 @@ builder.Services.AddOptions<MultiplayerV2Options>()
     .ValidateOnStart();
 builder.Services.AddSingleton<MultiplayerV2RateLimiter>();
 builder.Services.AddSingleton<MultiplayerV2LobbyService>();
+builder.Services.AddOptions<TeamMatchV2Options>()
+    .Bind(builder.Configuration.GetSection(TeamMatchV2Options.SectionName))
+    .Validate(options => !options.Enabled
+        || builder.Configuration.GetValue(
+            "TeamMatch:Maintenance:Enabled",
+            false),
+        "Team Match v2 requires Team Match maintenance.")
+    .Validate(options => !options.Enabled
+        || V2InvitationConfigurationValid(builder.Configuration),
+        "Team Match v2 requires valid lobby invitation keys.")
+    .ValidateOnStart();
 builder.Services.AddSingleton<Func<ICoordinatedMultiplayerStart>>(services => () =>
 {
     var invitations = services.GetRequiredService<ILobbyInvitationRegistry>();
@@ -282,11 +293,22 @@ bool IsTeamMatchEndpoint(HttpContext context) =>
 app.UseCors();
 app.Use(async (context, next) =>
 {
-    if (context.Request.Path.StartsWithSegments("/api/multiplayer/v2/lobbies"))
+    var multiplayerV2 = context.Request.Path.StartsWithSegments(
+        "/api/multiplayer/v2/lobbies");
+    var teamMatchV2 = context.Request.Path.StartsWithSegments(
+        "/api/team-matches/v2");
+    if (multiplayerV2 || teamMatchV2)
     {
         context.Response.Headers.CacheControl = "no-store";
         context.Response.Headers.Pragma = "no-cache";
-        if (!context.RequestServices.GetRequiredService<Microsoft.Extensions.Options.IOptions<MultiplayerV2Options>>().Value.Enabled)
+        var enabled = multiplayerV2
+            ? context.RequestServices.GetRequiredService<
+                Microsoft.Extensions.Options.IOptions<MultiplayerV2Options>>()
+                .Value.Enabled
+            : context.RequestServices.GetRequiredService<
+                Microsoft.Extensions.Options.IOptions<TeamMatchV2Options>>()
+                .Value.Enabled;
+        if (!enabled)
         {
             context.Response.StatusCode = StatusCodes.Status404NotFound;
             return;
@@ -334,6 +356,7 @@ app.MapGet("/api/health", () => Results.Ok(new HealthResponse("ok")));
 app.MapGet("/api/bots", () => Results.Ok(BotProfiles.All));
 app.MapMultiplayerRoomEndpoints();
 app.MapMultiplayerV2LobbyEndpoints();
+app.MapTeamMatchV2LobbyEndpoints();
 app.MapTeamMatchLobbyEndpoints();
 app.MapTeamMatchHostEndpoints();
 app.MapHub<MultiplayerRealtimeHub>("/hubs/multiplayer", options =>

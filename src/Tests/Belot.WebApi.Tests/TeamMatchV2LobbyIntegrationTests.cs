@@ -1,0 +1,516 @@
+namespace Belot.WebApi.Tests;
+
+using System.Net;
+using System.Text;
+using System.Text.Json;
+
+using Belot.Engine.Players;
+using Belot.WebApi;
+
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+using Npgsql;
+
+using Xunit;
+
+[Collection(PostgresLobbyInvitationCollection.Name)]
+public sealed class TeamMatchV2LobbyIntegrationTests
+{
+    private const string BasePath = "/api/team-matches/v2";
+    private const string InvitationKey =
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    [Fact]
+    public async Task DisabledAuthenticationAndMaintenanceRequirementsAreEnforced()
+    {
+        using var disabled = new ApiFactory();
+        using var disabledClient = disabled.CreateClient();
+        var hidden = await disabledClient.PostAsync(BasePath, null);
+        Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        Assert.Equal("no-store", hidden.Headers.CacheControl!.ToString());
+
+        using var root = new ApiFactory();
+        using var enabled = Configure(root);
+        using var client = enabled.CreateClient();
+        Assert.Equal(
+            HttpStatusCode.Unauthorized,
+            (await client.PostAsync(BasePath, null)).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Unauthorized,
+            (await client.GetAsync(BasePath + "/anything")).StatusCode);
+
+        using var noMaintenanceRoot = new ApiFactory();
+        using var noMaintenance = Configure(
+            noMaintenanceRoot,
+            new Dictionary<string, string?>
+            {
+                ["TeamMatch:Maintenance:Enabled"] = "false",
+            });
+        Assert.ThrowsAny<Exception>(() => noMaintenance.CreateClient());
+    }
+
+    [Fact]
+    public async Task InMemoryHttpContractIsPrivateMemberScopedAndCredentialSafe()
+    {
+        using var root = new ApiFactory(
+            profileDisplayNameProvider: ProfileNames());
+        using var factory = Configure(root);
+        using var client = factory.CreateClient();
+
+        var creation = await SendAsync(
+            client,
+            "host",
+            HttpMethod.Post,
+            BasePath,
+            """{"scheduledDeals":6,"organizerTable":2,"organizerSeat":"East"}""");
+        Assert.Equal(HttpStatusCode.Created, creation.StatusCode);
+        Assert.Equal("no-store", creation.Headers.CacheControl!.ToString());
+        var created = JsonDocument.Parse(
+            await creation.Content.ReadAsStringAsync()).RootElement;
+        var lobby = created.GetProperty("lobby");
+        var matchId = lobby.GetProperty("matchId").GetString()!;
+        var pin = created.GetProperty("pin").GetString()!;
+        var linkToken = created.GetProperty("linkToken").GetString()!;
+        Assert.Equal(BasePath + "/" + matchId, creation.Headers.Location!.ToString());
+        Assert.DoesNotContain(
+            "invitationId",
+            created.GetRawText(),
+            StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(
+            "userId",
+            created.GetRawText(),
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, lobby.GetProperty("yourSeat").GetProperty("table").GetInt32());
+        Assert.Equal("East", lobby.GetProperty("yourSeat").GetProperty("seat").GetString());
+
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "outsider",
+                HttpMethod.Get,
+                BasePath + "/" + matchId)).StatusCode);
+
+        var previewResponse = await SendAsync(
+            client,
+            "guest",
+            HttpMethod.Post,
+            BasePath + "/invitations/preview",
+            JsonSerializer.Serialize(new { pin }));
+        Assert.Equal(HttpStatusCode.OK, previewResponse.StatusCode);
+        Assert.Equal(
+            "no-store",
+            previewResponse.Headers.CacheControl!.ToString());
+        var previewText = await previewResponse.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(pin, previewText, StringComparison.Ordinal);
+        Assert.DoesNotContain(linkToken, previewText, StringComparison.Ordinal);
+        Assert.DoesNotContain("host", previewText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(
+            "userId",
+            previewText,
+            StringComparison.OrdinalIgnoreCase);
+        var preview = JsonDocument.Parse(previewText).RootElement;
+        Assert.Equal(7, preview.GetProperty("selectableSeats").GetArrayLength());
+        Assert.Equal(matchId, preview.GetProperty("matchId").GetString());
+
+        var admittedResponse = await SendAsync(
+            client,
+            "guest",
+            HttpMethod.Post,
+            BasePath + "/invitations/redeem",
+            JsonSerializer.Serialize(new
+            {
+                linkToken,
+                table = 1,
+                seat = PlayerPosition.North,
+            }));
+        Assert.Equal(HttpStatusCode.OK, admittedResponse.StatusCode);
+        var admittedText = await admittedResponse.Content.ReadAsStringAsync();
+        Assert.DoesNotContain(pin, admittedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(linkToken, admittedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "userId",
+            admittedText,
+            StringComparison.OrdinalIgnoreCase);
+        var admitted = JsonDocument.Parse(admittedText).RootElement;
+        Assert.Equal(1, admitted.GetProperty("yourSeat").GetProperty("table").GetInt32());
+        Assert.Equal(
+            "North",
+            admitted.GetProperty("yourSeat").GetProperty("seat").GetString());
+        Assert.Equal(
+            "Guest display",
+            admitted.GetProperty("seats")
+                .EnumerateArray()
+                .Single(seat =>
+                    seat.GetProperty("table").GetInt32() == 1
+                    && seat.GetProperty("seat").GetString() == "North")
+                .GetProperty("displayName")
+                .GetString());
+
+        var memberGet = await SendAsync(
+            client,
+            "guest",
+            HttpMethod.Get,
+            BasePath + "/" + matchId);
+        Assert.Equal(HttpStatusCode.OK, memberGet.StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Conflict,
+            (await SendAsync(
+                client,
+                "bypass",
+                HttpMethod.Post,
+                "/api/team-matches/" + matchId + "/join",
+                JsonSerializer.Serialize(new
+                {
+                    invitationCode = pin,
+                    table = 1,
+                    seat = PlayerPosition.West,
+                }))).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "bypass",
+                HttpMethod.Get,
+                BasePath + "/" + matchId)).StatusCode);
+    }
+
+    [Fact]
+    public async Task InvalidExpiredAndForeignInvitationsHaveOneUnavailableResponse()
+    {
+        using var root = new ApiFactory();
+        var clock = new CoordinatedMultiplayerStartTests.Clock();
+        using var factory = Configure(root, clock: clock);
+        using var client = factory.CreateClient();
+        var creation = await SendAsync(
+            client,
+            "host-invalid",
+            HttpMethod.Post,
+            BasePath);
+        var created = JsonDocument.Parse(
+            await creation.Content.ReadAsStringAsync()).RootElement;
+        var pin = created.GetProperty("pin").GetString()!;
+        var invalid = await SendAsync(
+            client,
+            "guest-invalid",
+            HttpMethod.Post,
+            BasePath + "/invitations/preview",
+            """{"pin":"invalid"}""");
+        var wrongMode = await factory.Services
+            .GetRequiredService<ILobbyInvitationRegistry>()
+            .IssueAsync(new LobbyInvitationRequest(
+                LobbyInvitationMode.Multiplayer,
+                "another-room"));
+        var foreign = await SendAsync(
+            client,
+            "guest-invalid",
+            HttpMethod.Post,
+            BasePath + "/invitations/preview",
+            JsonSerializer.Serialize(new { pin = wrongMode.Code }));
+        Assert.Equal(HttpStatusCode.NotFound, invalid.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+        Assert.Equal(
+            await invalid.Content.ReadAsStringAsync(),
+            await foreign.Content.ReadAsStringAsync());
+
+        clock.Advance(TeamMatchLobbyService.WaitingLifetime);
+        var expired = await SendAsync(
+            client,
+            "guest-invalid",
+            HttpMethod.Post,
+            BasePath + "/invitations/preview",
+            JsonSerializer.Serialize(new { pin }));
+        Assert.Equal(HttpStatusCode.NotFound, expired.StatusCode);
+        Assert.Equal(
+            await invalid.Content.ReadAsStringAsync(),
+            await expired.Content.ReadAsStringAsync());
+
+        var registry = factory.Services
+            .GetRequiredService<ILobbyInvitationRegistry>();
+        await registry.ReleaseAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.GetProperty("lobby").GetProperty("matchId").GetString()!,
+            LobbyInvitationReleaseReason.Revoked);
+        var foreignInvitation = await registry.IssueAsync(
+            new LobbyInvitationRequest(
+                LobbyInvitationMode.TeamMatch,
+                created.GetProperty("lobby").GetProperty("matchId").GetString()!,
+                "foreign-generation",
+                new LobbyInvitationLifetimes(
+                    TeamMatchLobbyService.WaitingLifetime,
+                    null)));
+        var foreignGeneration = await SendAsync(
+            client,
+            "guest-invalid",
+            HttpMethod.Post,
+            BasePath + "/invitations/preview",
+            JsonSerializer.Serialize(new { pin = foreignInvitation.Code }));
+        Assert.Equal(HttpStatusCode.NotFound, foreignGeneration.StatusCode);
+        Assert.Equal(
+            await invalid.Content.ReadAsStringAsync(),
+            await foreignGeneration.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task StaticOpenApiDocumentsSecureTeamMatchV2Admission()
+    {
+        using var root = new ApiFactory();
+        using var client = root.CreateClient();
+        var document = JsonDocument.Parse(
+            await client.GetStringAsync("/openapi/v1.json")).RootElement;
+        var paths = document.GetProperty("paths");
+        var create = paths.GetProperty(BasePath).GetProperty("post");
+        Assert.True(create.TryGetProperty("security", out _));
+        var preview = paths.GetProperty(
+            BasePath + "/invitations/preview").GetProperty("post");
+        Assert.True(preview.GetProperty("responses").TryGetProperty(
+            "429",
+            out _));
+        Assert.False(preview.TryGetProperty("parameters", out _));
+        Assert.True(preview.TryGetProperty("requestBody", out _));
+        var response = paths.GetProperty(BasePath + "/{matchId}")
+            .GetProperty("get")
+            .GetProperty("responses");
+        Assert.True(response.TryGetProperty("404", out _));
+    }
+
+    [Fact]
+    public async Task GuessingBudgetIsSharedAcrossBothGameModes()
+    {
+        using var root = new ApiFactory();
+        using var factory = Configure(
+            root,
+            new Dictionary<string, string?>
+            {
+                ["Multiplayer:V2:Enabled"] = "true",
+                ["Multiplayer:Maintenance:Enabled"] = "true",
+                ["Multiplayer:V2:RedemptionUserPerMinute"] = "2",
+                ["Multiplayer:V2:RedemptionIpPerMinute"] = "100",
+            });
+        using var client = factory.CreateClient();
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "guess",
+                HttpMethod.Post,
+                "/api/multiplayer/v2/lobbies/redeem",
+                """{"pin":"invalid"}""",
+                "10.0.0.4")).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.NotFound,
+            (await SendAsync(
+                client,
+                "guess",
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                """{"linkToken":"invalid"}""",
+                "10.0.0.4")).StatusCode);
+        var limited = await SendAsync(
+            client,
+            "guess",
+            HttpMethod.Post,
+            BasePath + "/invitations/redeem",
+            """{"pin":"invalid","table":1,"seat":"East"}""",
+            "10.0.0.5");
+        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        Assert.NotNull(limited.Headers.RetryAfter);
+    }
+
+    [MultiplayerPrestartRepositoryTests.PostgresPrestartFact]
+    public async Task DisposablePostgresProviderSupportsTheSameHttpContract()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(
+            MultiplayerPrestartRepositoryTests.PostgresPrestartFactAttribute
+                .ConnectionStringEnvironmentVariable)!;
+        var builder = new NpgsqlConnectionStringBuilder(connectionString);
+        if (builder.Host is not ("localhost" or "127.0.0.1" or "::1")
+            || string.IsNullOrEmpty(builder.Database)
+            || !builder.Database.StartsWith(
+                "belot_test_",
+                StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "Tests require a disposable loopback belot_test_ database.");
+        }
+
+        var databaseName = "belot_test_team_v2_"
+            + Guid.NewGuid().ToString("N");
+        await using var admin = new NpgsqlConnection(builder.ConnectionString);
+        await admin.OpenAsync();
+        await CreateDatabaseAsync(admin, databaseName);
+        try
+        {
+            builder.Database = databaseName;
+            await MigrateAsync(builder.ConnectionString);
+            using var root = new ApiFactory(
+                multiplayerConnectionString: builder.ConnectionString);
+            using var factory = Configure(root);
+            using var client = factory.CreateClient();
+            var creation = await SendAsync(
+                client,
+                "postgres-host",
+                HttpMethod.Post,
+                BasePath);
+            Assert.Equal(HttpStatusCode.Created, creation.StatusCode);
+            var created = JsonDocument.Parse(
+                await creation.Content.ReadAsStringAsync()).RootElement;
+            var matchId = created.GetProperty("lobby")
+                .GetProperty("matchId").GetString()!;
+            var pin = created.GetProperty("pin").GetString()!;
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    "postgres-guest",
+                    HttpMethod.Post,
+                    BasePath + "/invitations/preview",
+                    JsonSerializer.Serialize(new { pin }))).StatusCode);
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    "postgres-guest",
+                    HttpMethod.Post,
+                    BasePath + "/invitations/admit",
+                    JsonSerializer.Serialize(new
+                    {
+                        pin,
+                        table = 2,
+                        seat = PlayerPosition.West,
+                    }))).StatusCode);
+            Assert.Equal(
+                HttpStatusCode.OK,
+                (await SendAsync(
+                    client,
+                    "postgres-guest",
+                    HttpMethod.Get,
+                    BasePath + "/" + matchId)).StatusCode);
+            Assert.IsType<PostgresLobbyInvitationRegistry>(
+                factory.Services.GetRequiredService<ILobbyInvitationRegistry>());
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand(
+                $"DROP DATABASE \"{databaseName}\" WITH (FORCE);",
+                admin);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    private static WebApplicationFactory<Program> Configure(
+        ApiFactory root,
+        Dictionary<string, string?>? overrides = null,
+        TimeProvider? clock = null) =>
+        root.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, configuration) =>
+            {
+                var values = new Dictionary<string, string?>
+                {
+                    ["TeamMatch:V2:Enabled"] = "true",
+                    ["TeamMatch:Maintenance:Enabled"] = "true",
+                    ["TeamMatch:Maintenance:Interval"] = "01:00:00",
+                    ["LobbyInvitations:CurrentKeyId"] = "test",
+                    ["LobbyInvitations:Keys:test"] = InvitationKey,
+                };
+                if (overrides is not null)
+                {
+                    foreach (var item in overrides)
+                    {
+                        values[item.Key] = item.Value;
+                    }
+                }
+
+                configuration.AddInMemoryCollection(values);
+            });
+            if (clock is not null)
+            {
+                builder.ConfigureTestServices(services =>
+                    services.Replace(ServiceDescriptor.Singleton(clock)));
+            }
+        });
+
+    private static async Task<HttpResponseMessage> SendAsync(
+        HttpClient client,
+        string user,
+        HttpMethod method,
+        string path,
+        string? json = null,
+        string? ip = null)
+    {
+        using var request = ApiFactory.CreateAuthenticatedRequest(
+            method,
+            path,
+            ApiFactory.CreateAccessToken(user));
+        if (json is not null)
+        {
+            request.Content = new StringContent(
+                json,
+                Encoding.UTF8,
+                "application/json");
+        }
+
+        if (ip is not null)
+        {
+            request.Headers.Add("X-Test-Client-Ip", ip);
+        }
+
+        return await client.SendAsync(request);
+    }
+
+    private static TestProfileDisplayNameProvider ProfileNames()
+    {
+        var names = new TestProfileDisplayNameProvider();
+        names.SetDisplayName("host", "Host display");
+        names.SetDisplayName("guest", "Guest display");
+        return names;
+    }
+
+    private static async Task CreateDatabaseAsync(
+        NpgsqlConnection admin,
+        string databaseName)
+    {
+#pragma warning disable CA2100
+        await using var command = new NpgsqlCommand(
+            $"CREATE DATABASE \"{databaseName}\";",
+            admin);
+#pragma warning restore CA2100
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task MigrateAsync(string connectionString)
+    {
+        await using var dataSource = NpgsqlDataSource.Create(
+            connectionString);
+        await using var connection = await dataSource.OpenConnectionAsync();
+        await using (var roles = new NpgsqlCommand(
+            """
+            DO $roles$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+            END $roles$;
+            """,
+            connection))
+        {
+            await roles.ExecuteNonQueryAsync();
+        }
+
+        foreach (var file in Directory.GetFiles(
+                     Path.Combine(AppContext.BaseDirectory, "Migrations"),
+                     "*.sql")
+                 .OrderBy(path => path, StringComparer.Ordinal))
+        {
+            var sql = await File.ReadAllTextAsync(file);
+#pragma warning disable CA2100
+            await using var migration = new NpgsqlCommand(sql, connection);
+#pragma warning restore CA2100
+            await migration.ExecuteNonQueryAsync();
+        }
+    }
+}
