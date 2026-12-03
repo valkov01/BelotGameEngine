@@ -728,8 +728,18 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
                     });
             }
 
-            if (!stored.Record.IsReserved(this.GetCurrentTime()))
+            if (stored.Record.ReleasedAt is not null)
             {
+                if (stored.Record.ReleaseReason != release.Reason)
+                {
+                    return Task.FromResult(
+                        terminal with
+                        {
+                            Status = TeamMatchTerminalStatus.Conflict,
+                            Error = "The Team Match invitation was released for another reason.",
+                        });
+                }
+
                 rooms.AcknowledgeTerminalRelease(release);
                 return Task.FromResult(terminal);
             }

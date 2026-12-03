@@ -983,6 +983,12 @@ internal sealed partial class TeamMatchLobbyService
             }
 
             var match = this.rooms[matchId];
+            if (match.RegistryManaged)
+            {
+                return Conflict(
+                    "Use the coordinated cancellation path for this Team Match.");
+            }
+
             var lifecycleError = this.PrestartMutationError(match);
             if (lifecycleError != null)
             {
@@ -1623,6 +1629,29 @@ internal sealed partial class TeamMatchLobbyService
                     TeamMatchTerminalStatus.NotFound);
             }
 
+            if (terminal == TeamMatchLobbyLifecycleState.Cancelled
+                && (string.IsNullOrWhiteSpace(userId)
+                    || !string.Equals(
+                        room.HostId,
+                        userId,
+                        StringComparison.Ordinal)))
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.Forbidden);
+            }
+
+            if (terminal != TeamMatchLobbyLifecycleState.Cancelled
+                && room.LifecycleState
+                    is TeamMatchLobbyLifecycleState.Starting
+                    or TeamMatchLobbyLifecycleState.Started
+                && (room.StartAttemptId is not null
+                    || room.InvitationRotationAttemptId is not null))
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.Conflict,
+                    Error: "A coordinated transition is still in progress.");
+            }
+
             if (room.LifecycleState is TeamMatchLobbyLifecycleState.Completed
                 or TeamMatchLobbyLifecycleState.Cancelled
                 or TeamMatchLobbyLifecycleState.Expired)
@@ -1643,16 +1672,6 @@ internal sealed partial class TeamMatchLobbyService
 
             if (terminal == TeamMatchLobbyLifecycleState.Cancelled)
             {
-                if (string.IsNullOrWhiteSpace(userId)
-                    || !string.Equals(
-                        room.HostId,
-                        userId,
-                        StringComparison.Ordinal))
-                {
-                    return new TeamMatchTerminalResult(
-                        TeamMatchTerminalStatus.Forbidden);
-                }
-
                 if (room.LifecycleState
                     != TeamMatchLobbyLifecycleState.Waiting)
                 {
@@ -1974,6 +1993,13 @@ internal sealed partial class TeamMatchLobbyService
         if (room.LifecycleVersion != TeamMatchLobbyLifecycleVersion.V2
             || room.LifecycleState != TeamMatchLobbyLifecycleState.Waiting
             || this.timeProvider.GetUtcNow() < room.WaitingDeadlineAt)
+        {
+            return false;
+        }
+
+        if (room.RegistryManaged
+            && (room.InvitationRotationAttemptId is not null
+                || room.StartAttemptId is not null))
         {
             return false;
         }

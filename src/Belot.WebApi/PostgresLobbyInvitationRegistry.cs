@@ -28,6 +28,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
     private readonly Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile;
     private readonly Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation;
     private readonly Func<TeamMatchStartLease, CancellationToken, Task>? beforeTeamMatchStartReconcile;
+    private readonly Func<TeamMatchTerminalRelease, CancellationToken, Task>? beforeTerminalReleaseReconcile;
     private readonly ILogger<PostgresLobbyInvitationRegistry>? logger;
     private readonly object compensationGate = new();
     private readonly Dictionary<Guid, TeamMatchCompensationEntry> pendingCompensations = new();
@@ -44,6 +45,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null,
         Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation = null,
         Func<TeamMatchStartLease, CancellationToken, Task>? beforeTeamMatchStartReconcile = null,
+        Func<TeamMatchTerminalRelease, CancellationToken, Task>? beforeTerminalReleaseReconcile = null,
         ILogger<PostgresLobbyInvitationRegistry>? logger = null)
     {
         this.dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
@@ -57,6 +59,7 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
         this.beforeTeamMatchRotationReconcile = beforeTeamMatchRotationReconcile;
         this.beforeTeamMatchRotationOperation = beforeTeamMatchRotationOperation;
         this.beforeTeamMatchStartReconcile = beforeTeamMatchStartReconcile;
+        this.beforeTerminalReleaseReconcile = beforeTerminalReleaseReconcile;
         this.logger = logger;
     }
 
@@ -1653,11 +1656,23 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                     cancellationToken);
                 if (!result)
                 {
-                    return terminal with
+                    var exact = await FindReleasedTerminalAsync(
+                        release,
+                        session.Connection,
+                        session.Transaction,
+                        cancellationToken);
+                    if (!MatchesReleasedTerminal(exact, release))
                     {
-                        Status = TeamMatchTerminalStatus.Conflict,
-                        Error = "The Team Match invitation identity is unexpected.",
-                    };
+                        return terminal with
+                        {
+                            Status = TeamMatchTerminalStatus.Conflict,
+                            Error = "The Team Match invitation identity or release reason is unexpected.",
+                        };
+                    }
+
+                    await session.Transaction.CommitAsync(cancellationToken);
+                    rooms.AcknowledgeTerminalRelease(release);
+                    return terminal;
                 }
 
                 try
@@ -1671,10 +1686,36 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
                 }
                 catch
                 {
-                    await session.Transaction.DisposeAsync();
-                    var exact = await this.FindTeamMatchInvitationByIdAsync(
-                        release,
-                        CancellationToken.None);
+                    LobbyInvitationRecord? exact = null;
+                    Exception? cleanupFailure = null;
+                    try
+                    {
+                        await session.DisposeAsync();
+                    }
+                    catch (Exception failure)
+                    {
+                        cleanupFailure = failure;
+                    }
+
+                    try
+                    {
+                        if (this.beforeTerminalReleaseReconcile is not null)
+                        {
+                            await this.beforeTerminalReleaseReconcile(
+                                release,
+                                CancellationToken.None);
+                        }
+
+                        exact = await this.FindTeamMatchInvitationByIdAsync(
+                            release,
+                            CancellationToken.None);
+                    }
+                    catch (Exception)
+                    {
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match terminal release outcome is unresolved.");
+                    }
+
                     if (!MatchesReleasedTerminal(exact, release))
                     {
                         throw new LobbyInvitationStorageException(
@@ -1716,6 +1757,29 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             WHERE invitation_id = @invitation_id;
             """,
             connection);
+        command.Parameters.AddWithValue(
+            "invitation_id",
+            NpgsqlDbType.Uuid,
+            release.InvitationId);
+        return await ReadSingleRecordAsync(command, cancellationToken);
+    }
+
+    private static async Task<LobbyInvitationRecord?> FindReleasedTerminalAsync(
+        TeamMatchTerminalRelease release,
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT invitation_id, mode, target_id, owner_generation, code_key_id,
+                created_at, admission_expires_at, reservation_expires_at,
+                admission_closed_at, released_at, release_reason
+            FROM public.lobby_invitations
+            WHERE invitation_id = @invitation_id;
+            """,
+            connection,
+            transaction);
         command.Parameters.AddWithValue(
             "invitation_id",
             NpgsqlDbType.Uuid,

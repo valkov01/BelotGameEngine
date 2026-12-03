@@ -55,6 +55,22 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Equal(count, results.Select(result => result.Code).Distinct(StringComparer.Ordinal).Count());
     }
 
+    private static async Task<string?> ReadReleaseReasonAsync(
+        TestDatabase context,
+        Guid invitationId)
+    {
+        await using var connection =
+            await context.DataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT release_reason FROM public.lobby_invitations WHERE invitation_id = @id;",
+            connection);
+        command.Parameters.AddWithValue(
+            "id",
+            NpgsqlDbType.Uuid,
+            invitationId);
+        return (string?)await command.ExecuteScalarAsync();
+    }
+
     [PostgresInvitationFact]
     public async Task IndependentRegistriesSerializeCompetingCandidatesForTheSamePin()
     {
@@ -2937,6 +2953,19 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Null(await retryRegistry.FindActiveAsync(
             LobbyInvitationMode.TeamMatch,
             failureCreated.Lobby.MatchId));
+        var releasedAt = await ReadReleasedAtAsync(
+            context,
+            failureCreated.Invitation!.Invitation!.InvitationId);
+        var duplicate = await new TeamMatchCoordinatedLifecycleService(
+            retryRegistry,
+            failureRooms).RetryReleaseAsync(
+                failureCreated.Lobby.MatchId);
+        Assert.Equal(TeamMatchTerminalStatus.NotFound, duplicate.Status);
+        Assert.Equal(
+            releasedAt,
+            await ReadReleasedAtAsync(
+                context,
+                failureCreated.Invitation.Invitation.InvitationId));
 
         var cleanupRooms = CreateTeamRooms(context);
         var cleanupCreation = context.CreateRegistry(
@@ -3051,6 +3080,70 @@ public sealed class PostgresLobbyInvitationRegistryTests
         Assert.Null(await ambiguousRegistry.FindActiveAsync(
             LobbyInvitationMode.TeamMatch,
             ambiguous.Lobby.MatchId));
+
+        var lostRooms = CreateTeamRooms(context);
+        var lostCreation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 914 },
+                initialFillSequence: 975));
+        var lost = await new TeamMatchCoordinatedCreationService(
+            lostCreation,
+            lostRooms).CreateAsync(
+                "lost-host",
+                new CreateTeamMatchRequest());
+        var reconciliationCalls = 0;
+        var lostRegistry = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()),
+            commit: async (transaction, cancellationToken) =>
+            {
+                await transaction.CommitAsync(cancellationToken);
+                throw new InvalidOperationException(
+                    "ack lost");
+            },
+            beforeTerminalReleaseReconcile: (_, _) =>
+            {
+                Interlocked.Increment(ref reconciliationCalls);
+                throw new InvalidOperationException(
+                    "reconciliation unavailable");
+            });
+        await Assert.ThrowsAsync<LobbyInvitationStorageException>(
+            () => new TeamMatchCoordinatedLifecycleService(
+                lostRegistry,
+                lostRooms).CancelAsync(
+                    lost.Lobby!.MatchId,
+                    "lost-host"));
+        var retry = context.CreateRegistry(
+            new DeterministicRandom(Array.Empty<int>()));
+        Assert.Equal(
+            TeamMatchTerminalStatus.Success,
+            (await new TeamMatchCoordinatedLifecycleService(
+                retry,
+                lostRooms).RetryReleaseAsync(
+                    lost.Lobby.MatchId)).Status);
+        Assert.Equal(1, reconciliationCalls);
+    }
+
+    private static async Task<DateTimeOffset?> ReadReleasedAtAsync(
+        TestDatabase context,
+        Guid invitationId)
+    {
+        await using var connection =
+            await context.DataSource.OpenConnectionAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT released_at FROM public.lobby_invitations WHERE invitation_id = @id;",
+            connection);
+        command.Parameters.AddWithValue(
+            "id",
+            NpgsqlDbType.Uuid,
+            invitationId);
+        var value = await command.ExecuteScalarAsync();
+        return value switch
+        {
+            null or DBNull => null,
+            DateTimeOffset offset => offset,
+            DateTime dateTime => new DateTimeOffset(dateTime),
+            _ => throw new InvalidOperationException(),
+        };
     }
 
     [PostgresInvitationFact]
@@ -3101,6 +3194,62 @@ public sealed class PostgresLobbyInvitationRegistryTests
             rooms.GetMemberResults(
                 created.Lobby.MatchId,
                 "host").Status);
+    }
+
+    [PostgresInvitationFact]
+    public async Task RotationAcrossDeadlineExpiresOnlyThePublishedInvitation()
+    {
+        await using var context = await TestDatabase.CreateAsync();
+        var rooms = CreateTeamRooms(context);
+        var creation = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 931 },
+                initialFillSequence: 1010));
+        var created = await new TeamMatchCoordinatedCreationService(
+            creation,
+            rooms).CreateAsync("host", new CreateTeamMatchRequest());
+        var originalId = created.Invitation!.Invitation!.InvitationId;
+        var rotationRegistry = context.CreateRegistry(
+            new DeterministicRandom(
+                new[] { 932 },
+                initialFillSequence: 1020),
+            afterTeamMatchRotationCommit: (_, _) =>
+            {
+                context.Advance(
+                    TeamMatchLobbyService.WaitingLifetime);
+                return Task.CompletedTask;
+            });
+
+        var rotated = await new TeamMatchCoordinatedRotationService(
+            rotationRegistry,
+            rooms).RotateAsync(
+                created.Lobby!.MatchId,
+                "host");
+        Assert.Equal(
+            TeamMatchInvitationRotationStatus.Success,
+            rotated.Status);
+        var active = await rotationRegistry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId);
+        Assert.Equal(
+            rotated.Invitation!.Invitation!.InvitationId,
+            active!.InvitationId);
+
+        var terminal =
+            await new TeamMatchCoordinatedLifecycleService(
+                rotationRegistry,
+                rooms).ExpireAsync(
+                    created.Lobby.MatchId);
+        Assert.Equal(TeamMatchTerminalStatus.Success, terminal.Status);
+        Assert.Null(await rotationRegistry.FindActiveAsync(
+            LobbyInvitationMode.TeamMatch,
+            created.Lobby.MatchId));
+        var originalReason = await ReadReleaseReasonAsync(
+            context,
+            originalId);
+        Assert.Equal(
+            LobbyInvitationReleaseReason.Rotated.ToString(),
+            originalReason);
     }
 
     private static async Task FinishTeamMatchAsync(
@@ -3353,7 +3502,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
             Func<LobbyInvitationIssueResult, CancellationToken, Task>? afterTeamMatchRotationCommit = null,
             Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationReconcile = null,
             Func<TeamMatchInvitationRotationLease, CancellationToken, Task>? beforeTeamMatchRotationOperation = null,
-            Func<TeamMatchStartLease, CancellationToken, Task>? beforeTeamMatchStartReconcile = null)
+            Func<TeamMatchStartLease, CancellationToken, Task>? beforeTeamMatchStartReconcile = null,
+            Func<TeamMatchTerminalRelease, CancellationToken, Task>? beforeTerminalReleaseReconcile = null)
         {
             if (settings is null && maxAllocationAttempts is not null)
             {
@@ -3379,7 +3529,8 @@ public sealed class PostgresLobbyInvitationRegistryTests
                 afterTeamMatchRotationCommit,
                 beforeTeamMatchRotationReconcile,
                 beforeTeamMatchRotationOperation,
-                beforeTeamMatchStartReconcile);
+                beforeTeamMatchStartReconcile,
+                beforeTerminalReleaseReconcile);
         }
 
         public LobbyInvitationRequest Request(

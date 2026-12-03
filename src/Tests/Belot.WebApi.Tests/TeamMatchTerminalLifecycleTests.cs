@@ -158,6 +158,28 @@ public sealed class TeamMatchTerminalLifecycleTests
             waiting.Lobby.MatchId));
     }
 
+    [Fact]
+    public async Task UnauthorizedTerminalCancellationRemainsForbiddenAfterState()
+    {
+        var fixture = new Fixture(501);
+        var waiting = await fixture.CreateAsync("host");
+        Assert.Equal(
+            TeamMatchTerminalStatus.Success,
+            (await fixture.Terminal.CancelAsync(
+                waiting.Lobby!.MatchId,
+                "host")).Status);
+        Assert.Equal(
+            TeamMatchTerminalStatus.Forbidden,
+            (await fixture.Terminal.CancelAsync(
+                waiting.Lobby.MatchId,
+                "other")).Status);
+        Assert.Equal(
+            TeamMatchLobbyStatus.Conflict,
+            fixture.Rooms.CancelForLifecycle(
+                waiting.Lobby.MatchId,
+                "host").Status);
+    }
+
     private sealed class Fixture
     {
         private readonly Clock clock = new();
