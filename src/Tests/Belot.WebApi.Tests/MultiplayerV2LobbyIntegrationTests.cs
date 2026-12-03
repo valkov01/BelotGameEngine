@@ -384,7 +384,10 @@ public sealed class MultiplayerV2LobbyIntegrationTests
         var invalid = await SendAsync(client, "other", HttpMethod.Post, BasePath + "/redeem", "{\"pin\":\"bad\"}");
         Assert.Equal(HttpStatusCode.NotFound, invalid.StatusCode);
         var registry = services.GetRequiredService<ILobbyInvitationRegistry>();
-        var wrongMode = await registry.IssueAsync(new LobbyInvitationRequest(LobbyInvitationMode.TeamMatch, "v2-wrong-mode"));
+        var wrongMode = await registry.IssueAsync(new LobbyInvitationRequest(
+            LobbyInvitationMode.TeamMatch,
+            "v2-wrong-mode-" + id));
+        Assert.Equal(LobbyInvitationIssueStatus.Issued, wrongMode.Status);
         var wrong = await SendAsync(client, "other", HttpMethod.Post, BasePath + "/redeem", JsonSerializer.Serialize(new { pin = wrongMode.Code }));
         Assert.Equal(HttpStatusCode.NotFound, wrong.StatusCode);
         Assert.Equal(await invalid.Content.ReadAsStringAsync(), await wrong.Content.ReadAsStringAsync());

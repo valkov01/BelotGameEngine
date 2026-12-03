@@ -181,6 +181,115 @@ public sealed class TeamMatchV2LobbyIntegrationTests
     }
 
     [Fact]
+    public async Task LobbyGetRejectsEveryNonRegistryManagedV2OrUnauthorizedMatch()
+    {
+        using var root = new ApiFactory();
+        using var factory = Configure(root);
+        using var client = factory.CreateClient();
+        var rooms = factory.Services
+            .GetRequiredService<TeamMatchLobbyService>();
+        var legacy = rooms.Create(
+            "legacy-host",
+            new CreateTeamMatchRequest());
+        var unmanagedV2 = rooms.CreateV2(
+            "unmanaged-v2-host",
+            new CreateTeamMatchRequest());
+        var managed = await SendAsync(
+            client,
+            "managed-host",
+            HttpMethod.Post,
+            BasePath);
+        var managedId = JsonDocument.Parse(
+                await managed.Content.ReadAsStringAsync())
+            .RootElement
+            .GetProperty("lobby")
+            .GetProperty("matchId")
+            .GetString()!;
+
+        var responses = await Task.WhenAll(
+            SendAsync(
+                client,
+                "legacy-host",
+                HttpMethod.Get,
+                BasePath + "/" + legacy.Lobby!.MatchId),
+            SendAsync(
+                client,
+                "unmanaged-v2-host",
+                HttpMethod.Get,
+                BasePath + "/" + unmanagedV2.Lobby!.MatchId),
+            SendAsync(
+                client,
+                "missing-user",
+                HttpMethod.Get,
+                BasePath + "/missing"),
+            SendAsync(
+                client,
+                "outsider",
+                HttpMethod.Get,
+                BasePath + "/" + managedId));
+
+        foreach (var response in responses)
+        {
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        }
+
+        var bodies = await Task.WhenAll(
+            responses.Select(response =>
+                response.Content.ReadAsStringAsync()));
+        Assert.All(
+            bodies.Skip(1),
+            body => Assert.Equal(bodies[0], body));
+    }
+
+    [Fact]
+    public async Task CredentialValidationUsesExactlyOneNonNullRawValue()
+    {
+        using var root = new ApiFactory();
+        using var factory = Configure(root);
+        using var client = factory.CreateClient();
+        var creation = await SendAsync(
+            client,
+            "credential-host",
+            HttpMethod.Post,
+            BasePath);
+        var created = JsonDocument.Parse(
+            await creation.Content.ReadAsStringAsync()).RootElement;
+        var pin = created.GetProperty("pin").GetString()!;
+
+        foreach (var request in new[]
+                 {
+                     """{"pin":""}""",
+                     """{"pin":"   "}""",
+                     JsonSerializer.Serialize(new { pin = " " + pin }),
+                 })
+        {
+            var response = await SendAsync(
+                client,
+                Guid.NewGuid().ToString("N"),
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                request);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        }
+
+        foreach (var request in new[]
+                 {
+                     """{}""",
+                     """{"pin":null}""",
+                     """{"pin":"invalid","linkToken":" "}""",
+                 })
+        {
+            var response = await SendAsync(
+                client,
+                Guid.NewGuid().ToString("N"),
+                HttpMethod.Post,
+                BasePath + "/invitations/preview",
+                request);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        }
+    }
+
+    [Fact]
     public async Task InvalidExpiredAndForeignInvitationsHaveOneUnavailableResponse()
     {
         using var root = new ApiFactory();

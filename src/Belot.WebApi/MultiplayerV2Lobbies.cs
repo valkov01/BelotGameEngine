@@ -347,7 +347,9 @@ internal static class TeamMatchV2LobbyEndpoints
         IProfileDisplayNameProvider names,
         CancellationToken cancellationToken)
     {
-        var result = rooms.Get(matchId, UserId(caller));
+        var result = rooms.GetRegistryManagedV2(
+            matchId,
+            UserId(caller));
         return result.Status == TeamMatchLobbyStatus.Success
             ? Results.Ok(await ProjectAsync(
                 result.Lobby!,
@@ -448,8 +450,7 @@ internal static class TeamMatchV2LobbyEndpoints
         ValidateCredential(TeamMatchV2InvitationRequest? request)
     {
         if (request is null
-            || string.IsNullOrWhiteSpace(request.Pin)
-                == string.IsNullOrWhiteSpace(request.LinkToken))
+            || (request.Pin is null) == (request.LinkToken is null))
         {
             return (null, false, Results.BadRequest(new ApiError(
                 "Provide exactly one invitation credential.")));

@@ -940,6 +940,30 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
+    internal TeamMatchLobbyResult GetRegistryManagedV2(
+        string matchId,
+        string callerUserId)
+    {
+        lock (this.gate)
+        {
+            var match = this.Find(matchId);
+            if (match is null
+                || !match.RegistryManaged
+                || match.LifecycleVersion
+                    != TeamMatchLobbyLifecycleVersion.V2
+                || !IsMember(match, callerUserId))
+            {
+                return new TeamMatchLobbyResult(
+                    TeamMatchLobbyStatus.NotFound);
+            }
+
+            this.ExpireWaiting(match);
+            return new TeamMatchLobbyResult(
+                TeamMatchLobbyStatus.Success,
+                View(match, callerUserId));
+        }
+    }
+
     public TeamMatchLobbyResult Join(string matchId, string callerUserId, JoinTeamMatchRequest? request)
     {
         if (request == null || !ValidSeat(request.Table, request.Seat)
