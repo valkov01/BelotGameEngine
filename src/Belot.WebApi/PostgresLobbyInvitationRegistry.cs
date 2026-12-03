@@ -1617,6 +1617,123 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             }
         });
 
+    internal Task<TeamMatchTerminalResult> ReleaseTeamMatchTerminalAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        CancellationToken cancellationToken = default) =>
+        this.ReleaseTeamMatchTerminalAsync(
+            rooms,
+            rooms.GetTerminalRelease(matchId),
+            cancellationToken);
+
+    internal Task<TeamMatchTerminalResult> ReleaseTeamMatchTerminalAsync(
+        TeamMatchLobbyService rooms,
+        TeamMatchTerminalResult terminal,
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithoutDatabaseDetailsAsync(async () =>
+        {
+            ArgumentNullException.ThrowIfNull(rooms);
+            ArgumentNullException.ThrowIfNull(terminal);
+            if (terminal.Release is null)
+            {
+                return terminal;
+            }
+
+            var release = terminal.Release;
+            var session = await this.OpenLockedSessionAsync(
+                cancellationToken);
+            var confirmed = false;
+            try
+            {
+                var result = await ReleaseExactTerminalAsync(
+                    session.Connection,
+                    session.Transaction,
+                    release,
+                    this.GetCurrentTime(),
+                    cancellationToken);
+                if (!result)
+                {
+                    return terminal with
+                    {
+                        Status = TeamMatchTerminalStatus.Conflict,
+                        Error = "The Team Match invitation identity is unexpected.",
+                    };
+                }
+
+                try
+                {
+                    await (this.commit is null
+                        ? session.Transaction.CommitAsync(cancellationToken)
+                        : this.commit(
+                            session.Transaction,
+                            cancellationToken));
+                    confirmed = true;
+                }
+                catch
+                {
+                    await session.Transaction.DisposeAsync();
+                    var exact = await this.FindTeamMatchInvitationByIdAsync(
+                        release,
+                        CancellationToken.None);
+                    if (!MatchesReleasedTerminal(exact, release))
+                    {
+                        throw new LobbyInvitationStorageException(
+                            "The Team Match terminal release outcome is unresolved.");
+                    }
+
+                    confirmed = true;
+                }
+
+                rooms.AcknowledgeTerminalRelease(release);
+                return terminal;
+            }
+            finally
+            {
+                try
+                {
+                    await session.DisposeAsync();
+                }
+                catch (LobbyInvitationStorageException)
+                    when (confirmed)
+                {
+                    // The exact registry release is authoritative.
+                }
+            }
+        });
+
+    private async Task<LobbyInvitationRecord?> FindTeamMatchInvitationByIdAsync(
+        TeamMatchTerminalRelease release,
+        CancellationToken cancellationToken)
+    {
+        await using var connection =
+            await this.dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT invitation_id, mode, target_id, owner_generation, code_key_id,
+                created_at, admission_expires_at, reservation_expires_at,
+                admission_closed_at, released_at, release_reason
+            FROM public.lobby_invitations
+            WHERE invitation_id = @invitation_id;
+            """,
+            connection);
+        command.Parameters.AddWithValue(
+            "invitation_id",
+            NpgsqlDbType.Uuid,
+            release.InvitationId);
+        return await ReadSingleRecordAsync(command, cancellationToken);
+    }
+
+    private static bool MatchesReleasedTerminal(
+        LobbyInvitationRecord? invitation,
+        TeamMatchTerminalRelease release) =>
+        invitation is not null
+        && invitation.InvitationId == release.InvitationId
+        && invitation.Mode == LobbyInvitationMode.TeamMatch
+        && invitation.TargetId == release.MatchId
+        && invitation.OwnerGeneration == release.OwnerGeneration
+        && invitation.ReleasedAt is not null
+        && invitation.ReleaseReason == release.Reason;
+
     internal Task<TeamMatchLobbyResult> StartTeamMatchAsync(
         TeamMatchLobbyService rooms,
         string matchId,
@@ -2008,6 +2125,48 @@ internal sealed class PostgresLobbyInvitationRegistry : ILobbyInvitationRegistry
             throw new LobbyInvitationStorageException(
                 "The Team Match invitation could not be closed atomically.");
         }
+    }
+
+    private static async Task<bool> ReleaseExactTerminalAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        TeamMatchTerminalRelease release,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            UPDATE public.lobby_invitations
+            SET released_at = @released_at, release_reason = @reason
+            WHERE invitation_id = @invitation_id
+                AND mode = 'TeamMatch'
+                AND target_id = @target_id
+                AND owner_generation = @owner_generation
+                AND released_at IS NULL;
+            """,
+            connection,
+            transaction);
+        command.Parameters.AddWithValue(
+            "released_at",
+            NpgsqlDbType.TimestampTz,
+            now);
+        command.Parameters.AddWithValue(
+            "reason",
+            NpgsqlDbType.Text,
+            release.Reason.ToString());
+        command.Parameters.AddWithValue(
+            "invitation_id",
+            NpgsqlDbType.Uuid,
+            release.InvitationId);
+        command.Parameters.AddWithValue(
+            "target_id",
+            NpgsqlDbType.Text,
+            release.MatchId);
+        command.Parameters.AddWithValue(
+            "owner_generation",
+            NpgsqlDbType.Text,
+            release.OwnerGeneration);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     private static bool MatchesTeamMatchStart(

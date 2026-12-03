@@ -280,6 +280,8 @@ internal sealed partial class TeamMatchLobbyService
 
         public TeamMatchSeatActionBoundary? PendingActions { get; set; }
 
+        public TeamMatchTerminalRelease? TerminalRelease { get; set; }
+
         public required bool RegistryManaged { get; init; }
 
         public string? InvitationOwnerGeneration { get; init; }
@@ -1604,6 +1606,172 @@ internal sealed partial class TeamMatchLobbyService
         }
     }
 
+    internal TeamMatchTerminalResult BeginTerminalTransition(
+        string matchId,
+        string? userId,
+        TeamMatchLobbyLifecycleState terminal)
+    {
+        LobbyInvitationRules.EnsureValidTarget(
+            LobbyInvitationMode.TeamMatch,
+            matchId);
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            if (room is null)
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.NotFound);
+            }
+
+            if (room.LifecycleState is TeamMatchLobbyLifecycleState.Completed
+                or TeamMatchLobbyLifecycleState.Cancelled
+                or TeamMatchLobbyLifecycleState.Expired)
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.Success,
+                    ViewTerminal(room, userId),
+                    room.TerminalRelease);
+            }
+
+            if (room.StartAttemptId is not null
+                || room.InvitationRotationAttemptId is not null)
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.Conflict,
+                    Error: "A coordinated transition is still in progress.");
+            }
+
+            if (terminal == TeamMatchLobbyLifecycleState.Cancelled)
+            {
+                if (string.IsNullOrWhiteSpace(userId)
+                    || !string.Equals(
+                        room.HostId,
+                        userId,
+                        StringComparison.Ordinal))
+                {
+                    return new TeamMatchTerminalResult(
+                        TeamMatchTerminalStatus.Forbidden);
+                }
+
+                if (room.LifecycleState
+                    != TeamMatchLobbyLifecycleState.Waiting)
+                {
+                    return new TeamMatchTerminalResult(
+                        TeamMatchTerminalStatus.Conflict,
+                        Error: "Only a waiting match can be cancelled.");
+                }
+            }
+            else if (terminal == TeamMatchLobbyLifecycleState.Expired)
+            {
+                if (room.LifecycleState
+                    != TeamMatchLobbyLifecycleState.Waiting
+                    || this.timeProvider.GetUtcNow()
+                        < room.WaitingDeadlineAt)
+                {
+                    return new TeamMatchTerminalResult(
+                        TeamMatchTerminalStatus.Conflict,
+                        Error: "The waiting match has not expired.");
+                }
+            }
+            else if (terminal == TeamMatchLobbyLifecycleState.Completed)
+            {
+                if (room.LifecycleState
+                        != TeamMatchLobbyLifecycleState.Started
+                    || room.Game?.IsFinished != true)
+                {
+                    return new TeamMatchTerminalResult(
+                        TeamMatchTerminalStatus.Conflict,
+                        Error: "The authoritative game is not completed.");
+                }
+            }
+            else
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(terminal));
+            }
+
+            if (!room.RegistryManaged
+                || room.InvitationId is null
+                || room.InvitationOwnerGeneration is null)
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.Conflict,
+                    Error: "The Team Match is not registry-managed V2.");
+            }
+
+            var releaseReason = terminal switch
+            {
+                TeamMatchLobbyLifecycleState.Completed =>
+                    LobbyInvitationReleaseReason.Completed,
+                TeamMatchLobbyLifecycleState.Cancelled =>
+                    LobbyInvitationReleaseReason.Cancelled,
+                TeamMatchLobbyLifecycleState.Expired =>
+                    LobbyInvitationReleaseReason.Expired,
+                _ => throw new InvalidOperationException(),
+            };
+            room.LifecycleState = terminal;
+            room.PreStartInvitations.Clear();
+            room.ReplacementInvitations.Clear();
+            room.TerminalRelease = new TeamMatchTerminalRelease(
+                room.Id,
+                room.InvitationId.Value,
+                room.InvitationOwnerGeneration,
+                releaseReason);
+            return new TeamMatchTerminalResult(
+                TeamMatchTerminalStatus.Success,
+                ViewTerminal(room, userId),
+                room.TerminalRelease);
+        }
+    }
+
+    internal TeamMatchTerminalResult GetTerminalRelease(
+        string matchId)
+    {
+        lock (this.gate)
+        {
+            var room = this.Find(matchId);
+            if (room?.TerminalRelease is null)
+            {
+                return new TeamMatchTerminalResult(
+                    TeamMatchTerminalStatus.NotFound);
+            }
+
+            return new TeamMatchTerminalResult(
+                TeamMatchTerminalStatus.Success,
+                ViewTerminal(room, null),
+                room.TerminalRelease);
+        }
+    }
+
+    internal bool AcknowledgeTerminalRelease(
+        TeamMatchTerminalRelease release)
+    {
+        ArgumentNullException.ThrowIfNull(release);
+        lock (this.gate)
+        {
+            var room = this.Find(release.MatchId);
+            if (room?.TerminalRelease != release)
+            {
+                return false;
+            }
+
+            room.TerminalRelease = null;
+            return true;
+        }
+    }
+
+    private static TeamMatchLobbyDto? ViewTerminal(
+        RoomState room,
+        string? userId)
+    {
+        if (userId is not null && IsMember(room, userId))
+        {
+            return View(room, userId);
+        }
+
+        return null;
+    }
+
     private TeamMatchLobbyResult LookupHost(string matchId, string callerUserId)
     {
         var member = this.LookupMember(matchId, callerUserId);
@@ -1811,6 +1979,19 @@ internal sealed partial class TeamMatchLobbyService
         }
 
         room.LifecycleState = TeamMatchLobbyLifecycleState.Expired;
+        if (room.RegistryManaged
+            && room.InvitationId is { } invitationId
+            && room.InvitationOwnerGeneration is { } ownerGeneration)
+        {
+            room.PreStartInvitations.Clear();
+            room.ReplacementInvitations.Clear();
+            room.TerminalRelease ??= new TeamMatchTerminalRelease(
+                room.Id,
+                invitationId,
+                ownerGeneration,
+                LobbyInvitationReleaseReason.Expired);
+        }
+
         return true;
     }
 
@@ -1821,6 +2002,18 @@ internal sealed partial class TeamMatchLobbyService
             && room.Game?.IsFinished == true)
         {
             room.LifecycleState = TeamMatchLobbyLifecycleState.Completed;
+            if (room.RegistryManaged
+                && room.InvitationId is { } invitationId
+                && room.InvitationOwnerGeneration is { } ownerGeneration)
+            {
+                room.PreStartInvitations.Clear();
+                room.ReplacementInvitations.Clear();
+                room.TerminalRelease ??= new TeamMatchTerminalRelease(
+                    room.Id,
+                    invitationId,
+                    ownerGeneration,
+                    LobbyInvitationReleaseReason.Completed);
+            }
         }
     }
 

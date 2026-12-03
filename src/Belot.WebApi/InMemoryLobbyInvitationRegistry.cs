@@ -677,6 +677,72 @@ internal sealed class InMemoryLobbyInvitationRegistry : ILobbyInvitationRegistry
         }
     }
 
+    internal Task<TeamMatchTerminalResult> ReleaseTeamMatchTerminalAsync(
+        TeamMatchLobbyService rooms,
+        string matchId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var terminal = rooms.GetTerminalRelease(matchId);
+        return terminal.Release is null
+            ? Task.FromResult(terminal)
+            : this.ReleaseTeamMatchTerminalAsync(
+                rooms,
+                terminal,
+                cancellationToken);
+    }
+
+    internal Task<TeamMatchTerminalResult> ReleaseTeamMatchTerminalAsync(
+        TeamMatchLobbyService rooms,
+        TeamMatchTerminalResult terminal,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(rooms);
+        ArgumentNullException.ThrowIfNull(terminal);
+        var release = terminal.Release
+            ?? throw new ArgumentException(
+                "A terminal release identity is required.",
+                nameof(terminal));
+        lock (this.gate)
+        {
+            var target = new TargetKey(
+                LobbyInvitationMode.TeamMatch,
+                release.MatchId);
+            if (!this.activeByTarget.TryGetValue(
+                    target,
+                    out var invitationId)
+                || invitationId != release.InvitationId
+                || !this.invitations.TryGetValue(
+                    invitationId,
+                    out var stored)
+                || stored.Record.Mode != LobbyInvitationMode.TeamMatch
+                || stored.Record.TargetId != release.MatchId
+                || stored.Record.OwnerGeneration != release.OwnerGeneration)
+            {
+                return Task.FromResult(
+                    terminal with
+                    {
+                        Status = TeamMatchTerminalStatus.Conflict,
+                        Error = "The Team Match invitation identity is unexpected.",
+                    });
+            }
+
+            if (!stored.Record.IsReserved(this.GetCurrentTime()))
+            {
+                rooms.AcknowledgeTerminalRelease(release);
+                return Task.FromResult(terminal);
+            }
+
+            this.Release(
+                stored,
+                this.GetCurrentTime(),
+                release.Reason);
+            rooms.AcknowledgeTerminalRelease(release);
+            return Task.FromResult(terminal);
+        }
+    }
+
     public Task<LobbyInvitationRecord?> FindActiveAsync(
         LobbyInvitationMode mode,
         string targetId,
