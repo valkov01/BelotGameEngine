@@ -28,21 +28,39 @@ public sealed class TeamMatchV2AutomatedGameplayTests
     public async Task HttpGameplayCoversSupportedV2RosterShapesAndBarometerModes(
         TeamMatchSimulationScenario scenario)
     {
-        using var root = new ApiFactory(
-            teamMatchDeckSeed: scenario.Seed);
-        using var factory = ConfigureV2(root);
-        using var client = factory.CreateClient();
-        var simulator = new TeamMatchHttpSimulator(
-            client,
-            this.output,
-            matchId => factory.Services
-                .GetRequiredService<TeamMatchLobbyService>()
-                .GetCoordinatorForAudit(matchId));
-
-        var audit = await simulator.RunV2Async(scenario);
+        var audit = await this.RunAsync(scenario);
 
         Assert.Equal(4, audit.Scenario.ScheduledDeals);
         Assert.True(audit.ActualDeals >= audit.Scenario.ScheduledDeals);
+    }
+
+    [Theory]
+    [Trait("Category", "TeamMatchV2Matrix")]
+    [Trait("Category", "TeamMatchV2Boundary")]
+    [MemberData(
+        nameof(TeamMatchSimulationScenario.V2Boundary),
+        MemberType = typeof(TeamMatchSimulationScenario))]
+    public async Task HttpGameplayCoversEveryV2BoundaryConfiguration(
+        TeamMatchSimulationScenario scenario)
+    {
+        var audit = await this.RunAsync(scenario);
+
+        Assert.Contains(scenario.ScheduledDeals, new[] { 4, 20 });
+        Assert.True(audit.ActualDeals >= scenario.ScheduledDeals);
+    }
+
+    [Theory]
+    [Trait("Category", "TeamMatchV2Matrix")]
+    [MemberData(
+        nameof(TeamMatchSimulationScenario.V2Interior),
+        MemberType = typeof(TeamMatchSimulationScenario))]
+    public async Task HttpGameplayCoversEveryV2InteriorConfiguration(
+        TeamMatchSimulationScenario scenario)
+    {
+        var audit = await this.RunAsync(scenario);
+
+        Assert.InRange(scenario.ScheduledDeals, 5, 19);
+        Assert.True(audit.ActualDeals >= scenario.ScheduledDeals);
     }
 
     [Fact]
@@ -70,6 +88,57 @@ public sealed class TeamMatchV2AutomatedGameplayTests
                     (scenario.HumanCount, scenario.BarometerEnabled))
                 .Distinct()
                 .Count());
+    }
+
+    [Fact]
+    public void CoverageCatalogContainsOneHundredThirtySixUniqueV2Configurations()
+    {
+        var scenarios = TeamMatchSimulationScenario.V2Boundary
+            .Concat(TeamMatchSimulationScenario.V2Interior)
+            .Select(row =>
+                Assert.IsType<TeamMatchSimulationScenario>(Assert.Single(row)))
+            .ToArray();
+
+        Assert.Equal(136, scenarios.Length);
+        Assert.Equal(
+            136,
+            scenarios.Select(scenario =>
+                    (scenario.HumanCount, scenario.ScheduledDeals))
+                .Distinct()
+                .Count());
+        Assert.Equal(
+            8,
+            scenarios.Select(scenario => scenario.HumanCount).Distinct().Count());
+        Assert.Equal(
+            17,
+            scenarios.Select(scenario => scenario.ScheduledDeals)
+                .Distinct()
+                .Count());
+        Assert.All(scenarios, scenario =>
+        {
+            Assert.InRange(scenario.HumanCount, 1, 8);
+            Assert.InRange(scenario.ScheduledDeals, 4, 20);
+            Assert.Equal(10_620, scenario.Seed);
+            Assert.Equal(
+                scenario.HumanCount,
+                scenario.HumanSeats().Distinct().Count());
+        });
+    }
+
+    private async Task<TeamMatchSimulationAudit> RunAsync(
+        TeamMatchSimulationScenario scenario)
+    {
+        using var root = new ApiFactory(
+            teamMatchDeckSeed: scenario.Seed);
+        using var factory = ConfigureV2(root);
+        using var client = factory.CreateClient();
+        var simulator = new TeamMatchHttpSimulator(
+            client,
+            this.output,
+            matchId => factory.Services
+                .GetRequiredService<TeamMatchLobbyService>()
+                .GetCoordinatorForAudit(matchId));
+        return await simulator.RunV2Async(scenario);
     }
 
     private static WebApplicationFactory<Program> ConfigureV2(ApiFactory root) =>

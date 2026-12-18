@@ -48,6 +48,14 @@ public sealed record TeamMatchSimulationScenario(
                         SeedFor(humans, 4)),
                 }));
 
+    public static IEnumerable<object[]> V2Boundary =>
+        Enumerable.Range(1, 8).SelectMany(humans =>
+            new[] { 4, 20 }.Select(deals => Scenario(humans, deals)));
+
+    public static IEnumerable<object[]> V2Interior =>
+        Enumerable.Range(1, 8).SelectMany(humans =>
+            Enumerable.Range(5, 15).Select(deals => Scenario(humans, deals)));
+
     public static IReadOnlyList<TeamMatchSimulationScenario> All =>
         HumanCounts.Select(count => Create(count, 4))
             .Concat(HumanCounts.SelectMany(

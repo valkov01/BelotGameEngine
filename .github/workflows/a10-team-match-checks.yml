@@ -19,6 +19,7 @@ on:
         options:
           - smoke-and-regressions
           - full-matrix
+          - full-v2-matrix
 
 permissions:
   contents: read
@@ -49,7 +50,7 @@ jobs:
           dotnet test src/Tests/Belot.WebApi.Tests/Belot.WebApi.Tests.csproj
           --configuration Release
           --no-restore
-          --filter "FullyQualifiedName!~TeamMatchAutomatedSimulationTests"
+          --filter "FullyQualifiedName!~TeamMatchAutomatedSimulationTests&Category!=TeamMatchV2Matrix"
           --logger "trx;LogFileName=web-api-regression.trx"
           --results-directory TestResults/WebApi
       - name: Existing engine regression tests
@@ -74,3 +75,10 @@ jobs:
           && github.event.label.name == 'run-team-match-matrix')
     name: Full supported matrix
     uses: ./.github/workflows/a10-team-match-matrix.yml
+
+  full-v2-matrix:
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && inputs.suite == 'full-v2-matrix'
+    name: Full supported V2 matrix
+    uses: ./.github/workflows/a10-team-match-v2-matrix.yml
