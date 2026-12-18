@@ -35,6 +35,19 @@ public sealed record TeamMatchSimulationScenario(
                 SeedFor(1, deals)),
         });
 
+    public static IEnumerable<object[]> V2Gameplay =>
+        new[] { 1, 2, 8 }.SelectMany(humans =>
+            new[] { false, true }.Select(barometer =>
+                new object[]
+                {
+                    new TeamMatchSimulationScenario(
+                        humans,
+                        4,
+                        humans % 4,
+                        barometer,
+                        SeedFor(humans, 4)),
+                }));
+
     public static IReadOnlyList<TeamMatchSimulationScenario> All =>
         HumanCounts.Select(count => Create(count, 4))
             .Concat(HumanCounts.SelectMany(

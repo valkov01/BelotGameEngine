@@ -44,10 +44,20 @@ internal sealed class TeamMatchHttpSimulator
         this.coordinator = coordinator ?? (_ => null);
     }
 
-    public async Task<TeamMatchSimulationAudit> RunAsync(TeamMatchSimulationScenario scenario)
+    public Task<TeamMatchSimulationAudit> RunAsync(
+        TeamMatchSimulationScenario scenario) =>
+        this.RunCoreAsync(scenario, useV2: false);
+
+    public Task<TeamMatchSimulationAudit> RunV2Async(
+        TeamMatchSimulationScenario scenario) =>
+        this.RunCoreAsync(scenario, useV2: true);
+
+    private async Task<TeamMatchSimulationAudit> RunCoreAsync(
+        TeamMatchSimulationScenario scenario,
+        bool useV2)
     {
         var stopwatch = Stopwatch.StartNew();
-        var setup = await this.CreateAndStartAsync(scenario);
+        var setup = await this.CreateAndStartAsync(scenario, useV2);
         var counters = new TeamMatchActionCounters();
         var expectedRows = new List<ExpectedComparedDeal>();
         var releaseRows = new List<TeamMatchDealAudit>();
@@ -136,9 +146,10 @@ internal sealed class TeamMatchHttpSimulator
     }
 
     private async Task<SimulationSetup> CreateAndStartAsync(
-        TeamMatchSimulationScenario scenario)
+        TeamMatchSimulationScenario scenario,
+        bool useV2)
     {
-        var setup = await this.CreateLobbyAsync(scenario);
+        var setup = await this.CreateLobbyAsync(scenario, useV2);
         var humanSeats = scenario.HumanSeats();
         Assert.Equal(scenario.HumanCount, humanSeats.Count);
         if (scenario.HumanCount > 1)
@@ -156,20 +167,41 @@ internal sealed class TeamMatchHttpSimulator
         {
             var seat = humanSeats[index];
             var user = $"{setup.Host}-human-{index}";
-            using var join = await this.SendAsync(
-                HttpMethod.Post,
-                setup.Root + "/join",
-                user,
-                new
-                {
-                    invitationCode = setup.InvitationCode,
-                    table = seat.Table,
-                    seat = seat.Seat,
-                });
+            using var join = useV2
+                ? await this.SendAsync(
+                    HttpMethod.Post,
+                    "/api/team-matches/v2/invitations/redeem",
+                    user,
+                    new
+                    {
+                        pin = setup.InvitationCode,
+                        table = seat.Table,
+                        seat = seat.Seat,
+                    })
+                : await this.SendAsync(
+                    HttpMethod.Post,
+                    setup.Root + "/join",
+                    user,
+                    new
+                    {
+                        invitationCode = setup.InvitationCode,
+                        table = seat.Table,
+                        seat = seat.Seat,
+                    });
             this.AssertSuccess(join);
-            var joined = await this.ReadRequiredAsync<TeamMatchLobbyDto>(join);
-            Assert.Equal(seat.Table, joined.YourSeat.Table);
-            Assert.Equal(seat.Seat, joined.YourSeat.Seat);
+            if (useV2)
+            {
+                var joined = await this.ReadRequiredAsync<TeamMatchV2LobbyResponse>(join);
+                Assert.Equal(seat.Table, joined.YourSeat.Table);
+                Assert.Equal(seat.Seat, joined.YourSeat.Seat);
+            }
+            else
+            {
+                var joined = await this.ReadRequiredAsync<TeamMatchLobbyDto>(join);
+                Assert.Equal(seat.Table, joined.YourSeat.Table);
+                Assert.Equal(seat.Seat, joined.YourSeat.Seat);
+            }
+
             participants.Add(new TeamMatchParticipant(user, seat.Table, seat.Seat));
         }
 
@@ -186,11 +218,32 @@ internal sealed class TeamMatchHttpSimulator
 
         using var start = await this.SendAsync(HttpMethod.Post, setup.Root + "/start", setup.Host);
         this.AssertSuccess(start);
-        var lobby = await this.ReadRequiredAsync<TeamMatchLobbyDto>(start);
-        Assert.True(lobby.IsStarted);
-        Assert.Equal(8, lobby.Seats.Count(seat => seat.IsOccupied));
-        Assert.Equal(8 - scenario.HumanCount, lobby.Seats.Count(seat => seat.BotProfileId != null));
-        Assert.Equal(scenario.HumanCount, lobby.Seats.Count(seat => seat.BotProfileId == null));
+        if (useV2)
+        {
+            var lobby = await this.ReadRequiredAsync<TeamMatchV2LobbyResponse>(start);
+            Assert.True(lobby.IsStarted);
+            Assert.Equal(TeamMatchV2LifecycleState.Started, lobby.LifecycleState);
+            Assert.Equal(8, lobby.Seats.Count(seat => seat.IsOccupied));
+            Assert.Equal(
+                8 - scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId != null));
+            Assert.Equal(
+                scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId == null));
+        }
+        else
+        {
+            var lobby = await this.ReadRequiredAsync<TeamMatchLobbyDto>(start);
+            Assert.True(lobby.IsStarted);
+            Assert.Equal(8, lobby.Seats.Count(seat => seat.IsOccupied));
+            Assert.Equal(
+                8 - scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId != null));
+            Assert.Equal(
+                scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId == null));
+        }
+
         setup.Participants = participants;
         setup.Scenario = scenario;
         setup.Coordinator = this.coordinator(setup.MatchId);
@@ -200,12 +253,14 @@ internal sealed class TeamMatchHttpSimulator
         return setup;
     }
 
-    private async Task<SimulationSetup> CreateLobbyAsync(TeamMatchSimulationScenario scenario)
+    private async Task<SimulationSetup> CreateLobbyAsync(
+        TeamMatchSimulationScenario scenario,
+        bool useV2)
     {
-        var host = $"a10-6-{scenario.Name}-{Guid.NewGuid():N}";
+        var host = $"a10-{(useV2 ? "7" : "6")}-{scenario.Name}-{Guid.NewGuid():N}";
         using var created = await this.SendAsync(
             HttpMethod.Post,
-            "/api/team-matches",
+            useV2 ? "/api/team-matches/v2" : "/api/team-matches",
             host,
             new
             {
@@ -216,6 +271,26 @@ internal sealed class TeamMatchHttpSimulator
                 organizerSeat = PlayerPosition.South,
             });
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        if (useV2)
+        {
+            var v2Response =
+                await this.ReadRequiredAsync<CreateTeamMatchV2Response>(created);
+            Assert.Equal(scenario.ScheduledDeals, v2Response.Lobby.ScheduledDeals);
+            Assert.Equal(scenario.BarometerEnabled, v2Response.Lobby.BarometerEnabled);
+            Assert.False(string.IsNullOrWhiteSpace(v2Response.Pin));
+            Assert.False(string.IsNullOrWhiteSpace(v2Response.LinkToken));
+            Assert.Equal(1, v2Response.Lobby.YourSeat.Table);
+            Assert.Equal(PlayerPosition.South, v2Response.Lobby.YourSeat.Seat);
+            return new SimulationSetup(
+                host,
+                v2Response.Pin,
+                "/api/team-matches/v2/" + v2Response.Lobby.MatchId)
+            {
+                LinkToken = v2Response.LinkToken,
+                UseV2 = true,
+            };
+        }
+
         var response = await this.ReadRequiredAsync<CreateTeamMatchResponse>(created);
         Assert.Equal(scenario.ScheduledDeals, response.Lobby.ScheduledDeals);
         Assert.Equal(scenario.BarometerEnabled, response.Lobby.BarometerEnabled);
@@ -259,7 +334,8 @@ internal sealed class TeamMatchHttpSimulator
             var action = this.ChooseAction(current.Value, dealNumber, counters);
             var request = new TeamMatchHumanActionRequest(
                 current.Value.Revision,
-                $"a10-6-{setup.MatchKey}-d{dealNumber}-t{table}-m{guard}",
+                $"{(setup.UseV2 ? "a10-7" : "a10-6")}-{setup.MatchKey}"
+                    + $"-d{dealNumber}-t{table}-m{guard}",
                 action.Request);
             using var response = await this.SendAsync(
                 HttpMethod.Post,
@@ -404,6 +480,14 @@ internal sealed class TeamMatchHttpSimulator
         {
             Assert.Equal(table1Audit[index].FirstToPlay, table2Audit[index].FirstToPlay);
             Assert.Equal(table1Audit[index].Deal, table2Audit[index].Deal);
+            var expectedFirstToPlay = (index % 4) switch
+            {
+                0 => PlayerPosition.South,
+                1 => PlayerPosition.East,
+                2 => PlayerPosition.North,
+                _ => PlayerPosition.West,
+            };
+            Assert.Equal(expectedFirstToPlay, table1Audit[index].FirstToPlay);
         }
 
         using var response = await this.SendAsync(
@@ -432,6 +516,17 @@ internal sealed class TeamMatchHttpSimulator
             table => table.GetProperty("isFinished").GetBoolean()));
         Assert.Equal(0, overview.GetProperty("tables").EnumerateArray()
             .Count(table => table.GetProperty("isPaused").GetBoolean()));
+        if (setup.UseV2)
+        {
+            using var completedLobby = await this.SendAsync(
+                HttpMethod.Get,
+                setup.Root,
+                setup.Host);
+            var lobby = await this.ReadRequiredAsync<TeamMatchV2LobbyResponse>(
+                completedLobby);
+            Assert.True(lobby.IsStarted);
+            Assert.Equal(TeamMatchV2LifecycleState.Completed, lobby.LifecycleState);
+        }
     }
 
     private async Task AssertPrivateLobbySurfaceAsync(SimulationSetup setup)
@@ -445,7 +540,34 @@ internal sealed class TeamMatchHttpSimulator
             var json = await response.Content.ReadAsStringAsync();
             Assert.DoesNotContain("\"userId\"", json, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(setup.InvitationCode, json, StringComparison.Ordinal);
+            if (setup.LinkToken is not null)
+            {
+                Assert.DoesNotContain(setup.LinkToken, json, StringComparison.Ordinal);
+            }
+
             Assert.DoesNotContain("\"hand\"", json, StringComparison.OrdinalIgnoreCase);
+            if (setup.UseV2)
+            {
+                var lobby = this.ReadRequiredJson<TeamMatchV2LobbyResponse>(json);
+                Assert.Single(lobby.Seats.Where(seat => seat.IsYou));
+                Assert.True(lobby.Seats.Single(seat => seat.IsYou).IsHost
+                    == (participant.UserId == setup.Host));
+            }
+        }
+
+        if (setup.UseV2)
+        {
+            var outsider = setup.Host + "-outsider";
+            using var lobby = await this.SendAsync(
+                HttpMethod.Get,
+                setup.Root,
+                outsider);
+            Assert.Equal(HttpStatusCode.NotFound, lobby.StatusCode);
+            using var game = await this.SendAsync(
+                HttpMethod.Get,
+                setup.Root + "/game",
+                outsider);
+            Assert.Equal(HttpStatusCode.NotFound, game.StatusCode);
         }
     }
 
@@ -489,7 +611,7 @@ internal sealed class TeamMatchHttpSimulator
             var snapshot = await this.ReadRequiredAsync<TeamMatchGameSnapshotDto>(response);
             Assert.Equal(participant.Table, snapshot.Table);
             Assert.Equal(participant.Seat, snapshot.YourSeat);
-            Assert.Equal(setup.Root["/api/team-matches/".Length..], snapshot.MatchId);
+            Assert.Equal(setup.MatchId, snapshot.MatchId);
             Assert.NotEqual(HttpStatusCode.TooManyRequests, response.StatusCode);
             Assert.True(snapshot.State.Hand.Count <= 8);
             Assert.All(snapshot.State.Hand, card =>
@@ -527,7 +649,7 @@ internal sealed class TeamMatchHttpSimulator
                 table,
                 PlayerPosition.South);
             var state = ApiMapper.ToState(
-                setup.Root["/api/team-matches/".Length..],
+                setup.MatchId,
                 new Dictionary<string, string>(),
                 view);
             return state.PreviousRounds[dealNumber - 1];
@@ -658,6 +780,8 @@ internal sealed class TeamMatchHttpSimulator
     {
         public TeamMatchCoreCoordinator? Coordinator { get; set; }
 
+        public string? LinkToken { get; init; }
+
         public string MatchKey { get; } = Root[(Root.LastIndexOf('/') + 1)..];
 
         public string MatchId => this.MatchKey;
@@ -669,6 +793,8 @@ internal sealed class TeamMatchHttpSimulator
             new();
 
         public TeamMatchSimulationScenario Scenario { get; set; } = null!;
+
+        public bool UseV2 { get; init; }
     }
 
     private sealed record TeamMatchParticipant(
