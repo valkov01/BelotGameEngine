@@ -78,7 +78,9 @@ jobs:
 
   full-v2-matrix:
     if: >-
-      github.event_name == 'workflow_dispatch'
-      && inputs.suite == 'full-v2-matrix'
+      (github.event_name == 'workflow_dispatch' && inputs.suite == 'full-v2-matrix')
+      || (github.event_name == 'pull_request'
+          && github.event.action == 'labeled'
+          && github.event.label.name == 'run-team-match-matrix')
     name: Full supported V2 matrix
     uses: ./.github/workflows/a10-team-match-v2-matrix.yml
