@@ -87,6 +87,26 @@ multi-instance deployments. IP is the connection remote address, not client-supp
 headers: configure trusted proxy handling at the deployment boundary or clients behind a proxy
 may share one budget. Avoid logging request bodies and response bodies at proxies and telemetry.
 
+Team Match V2 has a separate aggregate ingress guard before authentication and
+separate authenticated gameplay budgets. The ingress policy is bounded at 600
+requests per IP minute, 30000 requests per IP hour and 32 concurrent requests.
+After verified JWT
+authentication, lobby, organizer, results and private game reads share a
+60-request user minute / 3600-request user hour budget. Gameplay actions have a
+120-request user minute / 7200-request user hour budget. The finite defaults
+cover the frontend's 2.5-second game polling (24/minute), 8-second lobby polling
+(8/minute), 12-second results polling (5/minute) and 12-second host organizer
+polling (5/minute), with headroom in the 60-read user budget. The scoped ingress
+IP budget supports eight users issuing those reads and a four-deal burst of
+legal actions from one address. Invitation creation, redemption and guessing
+retain their stricter `Multiplayer:V2` budgets, while prestart and live host
+controls retain the existing mutation budget.
+
+When a Team Match V2 policy rejects a request, gameplay state is not entered and
+the response retains the normal application `Retry-After` diagnostics, CORS
+exposure and `Cache-Control: no-store` behavior. Solo, Classic Multiplayer and
+Classic V2 multiplayer continue to use their existing policies.
+
 ### Team Match public-event playback
 
 Authenticated Team Match members can fetch their current private seat snapshot and replay the

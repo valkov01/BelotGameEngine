@@ -191,6 +191,38 @@ internal sealed class TeamMatchV2Options
     public const string SectionName = "TeamMatch:V2";
 
     public bool Enabled { get; set; }
+
+    public int IngressIpPerMinute { get; set; } = 600;
+
+    public int IngressIpPerHour { get; set; } = 30000;
+
+    public int IngressConcurrencyLimit { get; set; } = 32;
+
+    public int GameplayReadUserPerMinute { get; set; } = 60;
+
+    public int GameplayReadUserPerHour { get; set; } = 3600;
+
+    public int GameplayActionUserPerMinute { get; set; } = 120;
+
+    public int GameplayActionUserPerHour { get; set; } = 7200;
+
+    public int MaximumPartitions { get; set; } = 10000;
+
+    public bool ValidLimits() =>
+        new[]
+        {
+            this.IngressIpPerMinute,
+            this.IngressConcurrencyLimit,
+            this.GameplayReadUserPerMinute,
+            this.GameplayActionUserPerMinute,
+        }.All(limit => limit is >= 1 and <= 10000)
+        && new[]
+        {
+            this.IngressIpPerHour,
+            this.GameplayReadUserPerHour,
+            this.GameplayActionUserPerHour,
+        }.All(limit => limit is >= 1 and <= 100000)
+        && this.MaximumPartitions is >= 2 and <= 100000;
 }
 
 internal enum MultiplayerV2RateKind
@@ -201,6 +233,14 @@ internal enum MultiplayerV2RateKind
 }
 
 internal sealed record MultiplayerV2RateMetadata(MultiplayerV2RateKind Kind);
+
+internal enum TeamMatchV2RateKind
+{
+    Read,
+    Action,
+}
+
+internal sealed record TeamMatchV2RateMetadata(TeamMatchV2RateKind Kind);
 
 internal static class TeamMatchV2LobbyEndpoints
 {
@@ -228,6 +268,8 @@ internal static class TeamMatchV2LobbyEndpoints
             .Produces<TeamMatchV2LobbyResponse>()
             .Produces(400).Produces(401).Produces(404).Produces(409).Produces(429);
         group.MapGet("/{matchId}", GetAsync)
+            .WithMetadata(new TeamMatchV2RateMetadata(
+                TeamMatchV2RateKind.Read))
             .WithSummary("Get a member-scoped Team Match lobby")
             .Produces<TeamMatchV2LobbyResponse>()
             .Produces(401).Produces(404);
@@ -274,6 +316,8 @@ internal static class TeamMatchV2LobbyEndpoints
             .Produces(401).Produces(403).Produces(404).Produces(409)
             .Produces(429);
         group.MapGet("/invitations", ListInvitationsAsync)
+            .WithMetadata(new TeamMatchV2RateMetadata(
+                TeamMatchV2RateKind.Read))
             .WithSummary("List private Team Match V2 invitations for the caller")
             .Produces<IReadOnlyList<TeamMatchReplacementInvitationDto>>()
             .Produces(401).Produces(403);
@@ -287,14 +331,20 @@ internal static class TeamMatchV2LobbyEndpoints
             .Produces(401).Produces(403).Produces(404).Produces(409)
             .Produces(429);
         group.MapGet("/{matchId}/notices", GetNoticesAsync)
+            .WithMetadata(new TeamMatchV2RateMetadata(
+                TeamMatchV2RateKind.Read))
             .WithSummary("Get private Team Match removal notices")
             .Produces<IReadOnlyList<TeamMatchRemovalNoticeDto>>()
             .Produces(401).Produces(403).Produces(404);
         group.MapGet("/{matchId}/organizer", GetOrganizerAsync)
+            .WithMetadata(new TeamMatchV2RateMetadata(
+                TeamMatchV2RateKind.Read))
             .WithSummary("Get the organizer's public Team Match overview")
             .Produces<TeamMatchOrganizerOverviewDto>()
             .Produces(401).Produces(403).Produces(404).Produces(409);
         group.MapGet("/{matchId}/results", GetResultsAsync)
+            .WithMetadata(new TeamMatchV2RateMetadata(
+                TeamMatchV2RateKind.Read))
             .WithSummary("Get server-approved Team Match results for a member")
             .Produces<TeamMatchResultsView>()
             .Produces(401).Produces(403).Produces(404).Produces(409);
@@ -331,13 +381,15 @@ internal static class TeamMatchV2LobbyEndpoints
             .Produces(400).Produces(401).Produces(403).Produces(404)
             .Produces(409).Produces(429);
         group.MapGet("/{matchId}/game", GetGameAsync)
+            .WithMetadata(new TeamMatchV2RateMetadata(
+                TeamMatchV2RateKind.Read))
             .WithSummary("Get a private Team Match V2 seat snapshot")
             .Produces<TeamMatchGameSnapshotDto>()
             .Produces(400).Produces(401).Produces(403).Produces(404)
             .Produces(409);
         group.MapPost("/{matchId}/game/actions", SubmitActionAsync)
-            .WithMetadata(new MultiplayerV2RateMetadata(
-                MultiplayerV2RateKind.Mutate))
+            .WithMetadata(new TeamMatchV2RateMetadata(
+                TeamMatchV2RateKind.Action))
             .WithSummary("Submit a revision-checked Team Match V2 action")
             .Produces<TeamMatchGameSnapshotDto>()
             .Produces(400).Produces(401).Produces(403).Produces(404)

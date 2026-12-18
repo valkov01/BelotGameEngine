@@ -181,6 +181,9 @@ builder.Services.AddSingleton<MultiplayerV2RateLimiter>();
 builder.Services.AddSingleton<MultiplayerV2LobbyService>();
 builder.Services.AddOptions<TeamMatchV2Options>()
     .Bind(builder.Configuration.GetSection(TeamMatchV2Options.SectionName))
+    .Validate(
+        options => options.ValidLimits(),
+        "Team Match v2 rate limit bounds are invalid.")
     .Validate(options => !options.Enabled
         || builder.Configuration.GetValue(
             "TeamMatch:Maintenance:Enabled",
@@ -190,6 +193,7 @@ builder.Services.AddOptions<TeamMatchV2Options>()
         || V2InvitationConfigurationValid(builder.Configuration),
         "Team Match v2 requires valid lobby invitation keys.")
     .ValidateOnStart();
+builder.Services.AddSingleton<TeamMatchV2RateLimiter>();
 builder.Services.AddSingleton<Func<ICoordinatedMultiplayerStart>>(services => () =>
 {
     var invitations = services.GetRequiredService<ILobbyInvitationRegistry>();
@@ -290,6 +294,8 @@ bool HybridRateLimitEnabled() =>
     app.Configuration.GetValue("RateLimit:Hybrid:Enabled", false);
 bool IsTeamMatchEndpoint(HttpContext context) =>
     context.GetEndpoint()?.Metadata.GetMetadata<TeamMatchRateLimitMetadata>() is not null;
+bool IsTeamMatchV2Endpoint(HttpContext context) =>
+    context.Request.Path.StartsWithSegments("/api/team-matches/v2");
 app.UseCors();
 app.Use(async (context, next) =>
 {
@@ -317,6 +323,9 @@ app.Use(async (context, next) =>
 
     await next();
 });
+app.UseWhen(
+    IsTeamMatchV2Endpoint,
+    branch => branch.UseMiddleware<TeamMatchV2IngressRateLimitMiddleware>());
 app.UseWhen(
     context => HybridRateLimitEnabled() && IsTeamMatchEndpoint(context),
     branch => branch.UseMiddleware<HybridIpRateLimitMiddleware>());
@@ -348,7 +357,12 @@ app.UseWhen(
     _ => HybridRateLimitEnabled(),
     branch => branch.UseMiddleware<TeamMatchRateLimitMiddleware>());
 app.UseWhen(
-    context => !HybridRateLimitEnabled() || !IsTeamMatchEndpoint(context),
+    IsTeamMatchV2Endpoint,
+    branch => branch.UseMiddleware<
+        TeamMatchV2AuthenticatedRateLimitMiddleware>());
+app.UseWhen(
+    context => !IsTeamMatchV2Endpoint(context)
+        && (!HybridRateLimitEnabled() || !IsTeamMatchEndpoint(context)),
     branch => branch.UseRateLimiter());
 app.UseStaticFiles();
 
