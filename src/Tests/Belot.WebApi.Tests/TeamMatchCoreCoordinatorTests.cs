@@ -1,5 +1,7 @@
 namespace Belot.WebApi.Tests;
 
+using System.Text.Json;
+
 using Belot.Engine.Game;
 using Belot.Engine.GameMechanics;
 using Belot.Engine.Players;
@@ -233,6 +235,178 @@ public sealed class TeamMatchCoreCoordinatorTests
         Assert.Equal(coordinator.AllowedDeals, coordinator.GetRoundsPlayed(2));
         Assert.Equal(0, coordinator.GetHangingPoints(1));
         Assert.Equal(0, coordinator.GetHangingPoints(2));
+    }
+
+    [Fact]
+    public void RecoveryFeasibilityRestoresIndependentTablesFromDealAndActionTranscripts()
+    {
+        const int seed = 734;
+        var original = new TeamMatchCoreCoordinator(4, seed);
+        var tableOneActions = new List<(int Table, PlayerPosition Seat, BelotAction Action)>();
+        var tableTwoActions = new List<(int Table, PlayerPosition Seat, BelotAction Action)>();
+
+        RecordOneCompleteBoard(original, 1, tableOneActions, BidType.AllTrumps);
+        RecordActions(original, 1, tableOneActions, 9, BidType.AllTrumps);
+        RecordActions(original, 2, tableTwoActions, 15, BidType.NoTrumps);
+
+        Assert.Equal(1, original.GetRoundsPlayed(1));
+        Assert.Equal(0, original.GetRoundsPlayed(2));
+        Assert.NotEqual(
+            original.GetSeatView(1, PlayerPosition.South).Decision,
+            BelotDecision.None);
+        Assert.NotEqual(
+            original.GetSeatView(2, PlayerPosition.South).Decision,
+            BelotDecision.None);
+
+        var recovered = new TeamMatchCoreCoordinator(4, seed);
+        Replay(recovered, tableOneActions);
+        Replay(recovered, tableTwoActions);
+
+        AssertEquivalentCurrentState(original, recovered);
+    }
+
+    [Fact]
+    public void RecoveryFeasibilityRestoresCompletedTwoTableMatchAudit()
+    {
+        const int seed = 928;
+        var original = new TeamMatchCoreCoordinator(4, seed);
+        var actions = new List<(int Table, PlayerPosition Seat, BelotAction Action)>();
+        var guard = 0;
+        while (!original.IsFinished)
+        {
+            Assert.True(++guard < 800, "A four-deal recovery transcript exceeded its action budget.");
+            var progressed = false;
+            for (var table = 1; table <= 2; table++)
+            {
+                var publicView = original.GetSeatView(table, PlayerPosition.South);
+                if (publicView.Decision == BelotDecision.None)
+                {
+                    continue;
+                }
+
+                var contract = table == 1 ? BidType.AllTrumps : BidType.NoTrumps;
+                var recorded = RecordAction(original, table, contract);
+                actions.Add((table, recorded.Seat, recorded.Action));
+                progressed = true;
+            }
+
+            Assert.True(progressed || original.IsFinished);
+        }
+
+        var recovered = new TeamMatchCoreCoordinator(4, seed);
+        Replay(recovered, actions);
+
+        Assert.True(recovered.IsFinished);
+        AssertEquivalentCurrentState(original, recovered);
+        Assert.Equal(
+            JsonSerializer.Serialize(original.GetRoundsForAudit(1)),
+            JsonSerializer.Serialize(recovered.GetRoundsForAudit(1)));
+        Assert.Equal(
+            JsonSerializer.Serialize(original.GetRoundsForAudit(2)),
+            JsonSerializer.Serialize(recovered.GetRoundsForAudit(2)));
+        Assert.Equal(
+            JsonSerializer.Serialize(original.GetComparedResults()),
+            JsonSerializer.Serialize(recovered.GetComparedResults()));
+    }
+
+    private static void RecordOneCompleteBoard(
+        TeamMatchCoreCoordinator coordinator,
+        int table,
+        List<(int Table, PlayerPosition Seat, BelotAction Action)> transcript,
+        BidType openingBid)
+    {
+        var before = coordinator.GetRoundsPlayed(table);
+        var guard = 0;
+        while (coordinator.GetRoundsPlayed(table) == before)
+        {
+            Assert.True(++guard < 100, "A recovery transcript board exceeded its action budget.");
+            var recorded = RecordAction(coordinator, table, openingBid);
+            transcript.Add((table, recorded.Seat, recorded.Action));
+        }
+    }
+
+    private static void RecordActions(
+        TeamMatchCoreCoordinator coordinator,
+        int table,
+        List<(int Table, PlayerPosition Seat, BelotAction Action)> transcript,
+        int count,
+        BidType openingBid)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            var recorded = RecordAction(coordinator, table, openingBid);
+            transcript.Add((table, recorded.Seat, recorded.Action));
+        }
+    }
+
+    private static (PlayerPosition Seat, BelotAction Action) RecordAction(
+        TeamMatchCoreCoordinator coordinator,
+        int table,
+        BidType openingBid)
+    {
+        var publicView = coordinator.GetSeatView(table, PlayerPosition.South);
+        var seat = publicView.ToMove;
+        Assert.NotEqual(PlayerPosition.Unknown, seat);
+        var view = coordinator.GetSeatView(table, seat);
+        BelotAction action;
+        if (view.Decision == BelotDecision.Bid)
+        {
+            action = BelotAction.Bid(view.Bids.Count == 0 ? openingBid : BidType.Pass);
+        }
+        else if (view.Decision == BelotDecision.Announce)
+        {
+            action = BelotAction.Declare(null);
+        }
+        else
+        {
+            Assert.Equal(BelotDecision.PlayCard, view.Decision);
+            Assert.NotEmpty(view.PlayableCards);
+            action = BelotAction.PlayCard(view.PlayableCards[0]);
+        }
+
+        Assert.Equal(BelotActResult.Ok, coordinator.Act(table, seat, action));
+        return (seat, action);
+    }
+
+    private static void Replay(
+        TeamMatchCoreCoordinator coordinator,
+        IEnumerable<(int Table, PlayerPosition Seat, BelotAction Action)> transcript)
+    {
+        foreach (var step in transcript)
+        {
+            Assert.Equal(
+                BelotActResult.Ok,
+                coordinator.Act(step.Table, step.Seat, step.Action));
+        }
+    }
+
+    private static void AssertEquivalentCurrentState(
+        TeamMatchCoreCoordinator expected,
+        TeamMatchCoreCoordinator actual)
+    {
+        Assert.Equal(expected.ScheduledDeals, actual.ScheduledDeals);
+        Assert.Equal(expected.AllowedDeals, actual.AllowedDeals);
+        Assert.Equal(expected.IsFinished, actual.IsFinished);
+        foreach (var table in new[] { 1, 2 })
+        {
+            Assert.Equal(expected.GetRoundsPlayed(table), actual.GetRoundsPlayed(table));
+            Assert.Equal(expected.GetHangingPoints(table), actual.GetHangingPoints(table));
+            Assert.Equal(
+                expected.IsAwaitingSharedBoundary(table),
+                actual.IsAwaitingSharedBoundary(table));
+            foreach (var seat in new[]
+            {
+                PlayerPosition.South,
+                PlayerPosition.East,
+                PlayerPosition.North,
+                PlayerPosition.West,
+            })
+            {
+                Assert.Equal(
+                    JsonSerializer.Serialize(expected.GetSeatView(table, seat)),
+                    JsonSerializer.Serialize(actual.GetSeatView(table, seat)));
+            }
+        }
     }
 
     private static void PlayOneBoard(TeamMatchCoreCoordinator match, int table, BidType contract)
