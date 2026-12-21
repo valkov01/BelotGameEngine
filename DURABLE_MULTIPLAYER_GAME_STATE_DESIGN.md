@@ -220,6 +220,30 @@ must never be required to make the engine commit.
 The transaction intentionally avoids “mutate engine, then write database.” A database failure must
 discard the candidate and retain the previous revision.
 
+### Replay ordering and transaction lock protocol
+
+Every Team Match journal entry has a match-global sequence, an absolute table, and the resulting
+table revision. Replay consumes the global sequence, so the request that completes the shared
+boundary has a deterministic position: its table action is applied first, the comparison and shared
+transition are applied immediately after it, and no later action is replayed until that transition
+is complete. Independent actions from another table remain accepted by table revision only when
+they do not cross the shared boundary. A transition that extends or completes both tables is one
+logical journal step; it advances both table projections atomically rather than replaying as two
+unordered table-local actions.
+
+Transactions use one uniform lock order. An ordinary action locks only its table row. A Team Match
+transaction that can affect a shared boundary locks the match row first, then table 1, then table 2,
+regardless of which table submitted the action. A normal Team Match action must lock and mutate only
+its own table unless its resulting deal can resolve the shared boundary; this avoids making each
+table depend on unrelated progress while still preventing boundary deadlocks.
+
+Before returning any private seat projection, including the response stored for an idempotent
+retry, the caller's current authenticated identity, seat binding, seat generation, lifecycle and
+tenant/match scope are checked under the relevant aggregate lock. A receipt proves that the action
+committed; it does not prove that its original actor still owns the seat. A revoked, replaced or
+otherwise unauthorized caller receives only the normal authorization result, never a cached hand or
+the original private action response.
+
 ### Ordinary multiplayer automation
 
 An accepted human command and the immediately executed bot commands can be one action transaction

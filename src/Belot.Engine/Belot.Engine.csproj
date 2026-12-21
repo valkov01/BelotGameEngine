@@ -42,6 +42,9 @@
       <_Parameter1>Belot.UI</_Parameter1>
     </AssemblyAttribute>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Belot.WebApi</_Parameter1>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>Belot.UI.Tests</_Parameter1>
     </AssemblyAttribute>
   </ItemGroup>
