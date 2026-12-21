@@ -214,6 +214,197 @@ public sealed class DurableGameStateReplayTests
     }
 
     [Fact]
+    public void SerializedTeamMatchReplayPreservesMixedHumanBotForcedCards()
+    {
+        var boards = CreateExplicitBoards(4);
+        var original = new TeamMatchCoreCoordinator(4, boards, PlayerPosition.West);
+        original.SetHumanSeats(1, PlayerPosition.South);
+        var boundary = new TeamMatchSeatActionBoundary(
+            original,
+            new[] { new TeamMatchHumanSeat(1, PlayerPosition.South, "human") });
+        var actions = new List<DurableGameActionDto>();
+
+        while (original.GetRoundsPlayed(1) == 0)
+        {
+            RecordBoundaryAction(original, boundary, 1, actions, BidType.NoTrumps);
+        }
+
+        Assert.Contains(actions, action => action.Seat == (int)PlayerPosition.South);
+        Assert.Contains(actions, action => action.Seat != (int)PlayerPosition.South);
+        var transcript = new DurableTeamMatchTranscriptDto(
+            DurableGameStateReplay.SchemaVersion,
+            4,
+            PlayerPosition.West,
+            true,
+            boards.Select((board, index) =>
+                DurableGameStateReplay.CreateDeal(index + 1, board)).ToArray(),
+            actions,
+            PlayerPosition.South);
+        var json = DurableGameStateReplay.Serialize(transcript);
+        var replayed = DurableGameStateReplay.Replay(
+            DurableGameStateReplay.DeserializeTeamMatch(json));
+
+        Assert.Equal(json, DurableGameStateReplay.Serialize(
+            DurableGameStateReplay.DeserializeTeamMatch(json)));
+        AssertEquivalent(original, replayed);
+    }
+
+    [Fact]
+    public void SerializedTeamMatchReplayPreservesOrderedLiveSeatReplacementRevisions()
+    {
+        var boards = CreateExplicitBoards(4);
+        var original = new TeamMatchCoreCoordinator(4, boards, PlayerPosition.South);
+        original.SetHumanSeats(1, PlayerPosition.South);
+        var boundary = new TeamMatchSeatActionBoundary(
+            original,
+            new[] { new TeamMatchHumanSeat(1, PlayerPosition.South, "first-owner") });
+        var actions = new List<DurableGameActionDto>();
+
+        RecordBoundaryAction(
+            original, boundary, 1, actions, humanUserId: "first-owner");
+        RecordBoundaryAction(
+            original, boundary, 1, actions, humanUserId: "first-owner");
+
+        boundary.RevokeForTrustedCoordinator(1, PlayerPosition.South);
+        var changes = new List<DurableTeamMatchSeatOwnershipChangeDto>
+        {
+            new(
+                DurableGameStateReplay.SchemaVersion,
+                actions.Count,
+                1,
+                3,
+                PlayerPosition.South,
+                DurableTeamMatchSeatControllerKind.Unassigned,
+                1),
+        };
+        original.SetHumanSeats(1, PlayerPosition.Unknown);
+        changes.Add(new(
+            DurableGameStateReplay.SchemaVersion,
+            actions.Count,
+            1,
+            3,
+            PlayerPosition.South,
+            DurableTeamMatchSeatControllerKind.Bot,
+            0));
+
+        RecordBoundaryAction(original, boundary, 1, actions);
+
+        boundary.AssignForTrustedCoordinator(1, PlayerPosition.South, "replacement-owner");
+        original.SetHumanSeats(1, PlayerPosition.South);
+        changes.Add(new(
+            DurableGameStateReplay.SchemaVersion,
+            actions.Count,
+            1,
+            5,
+            PlayerPosition.South,
+            DurableTeamMatchSeatControllerKind.Human,
+            1));
+        RecordBoundaryAction(original, boundary, 1, actions);
+
+        var transcript = new DurableTeamMatchTranscriptDto(
+            DurableGameStateReplay.SchemaVersion,
+            4,
+            PlayerPosition.South,
+            true,
+            boards.Select((board, index) =>
+                DurableGameStateReplay.CreateDeal(index + 1, board)).ToArray(),
+            actions,
+            PlayerPosition.South,
+            PlayerPosition.Unknown,
+            changes);
+        var json = DurableGameStateReplay.Serialize(transcript);
+        var replayed = DurableGameStateReplay.Replay(
+            DurableGameStateReplay.DeserializeTeamMatch(json));
+
+        Assert.Equal(6, boundary.GetTableRevision("replacement-owner", 1, PlayerPosition.South));
+        Assert.Equal(new long[] { 6 }, actions.TakeLast(1).Select(action => action.TableRevision));
+        AssertEquivalent(original, replayed);
+    }
+
+    [Fact]
+    public void SerializedReplayKeepsEngineDeclarationAndBeloteNormalization()
+    {
+        var board = DeclarationBoard();
+        var original = new BelotMatch(new BelotMatchOptions
+        {
+            FirstToPlay = PlayerPosition.South,
+            HumanSeats = AllSeats,
+            DealOrderProvider = _ => board,
+        });
+        original.Start();
+        var actions = new List<DurableGameActionDto>();
+        var declaredDuplicates = false;
+        var normalizedBelote = false;
+
+        while (!declaredDuplicates || !normalizedBelote)
+        {
+            var seat = original.ToMove;
+            var view = original.GetView(seat);
+            BelotAction action;
+            if (view.Decision == BelotDecision.Bid)
+            {
+                action = BelotAction.Bid(view.Bids.Count == 0 ? BidType.Clubs : BidType.Pass);
+            }
+            else if (view.Decision == BelotDecision.Announce)
+            {
+                var offered = view.AvailableAnnounces[0];
+                action = BelotAction.Declare(new Announce[]
+                {
+                    new(offered.Type, offered.Card),
+                    new Announce(offered.Type, offered.Card),
+                    new Announce((AnnounceType)99, offered.Card),
+                });
+                declaredDuplicates = true;
+            }
+            else
+            {
+                var card = view.PlayableCards.FirstOrDefault(
+                    candidate => !view.BeloteCards.Contains(candidate));
+                if (card == null)
+                {
+                    action = BelotAction.PlayCard(view.PlayableCards[0], false);
+                }
+                else
+                {
+                    action = BelotAction.PlayCard(card, true);
+                }
+            }
+
+            actions.Add(DurableGameStateReplay.CreateAction(
+                actions.Count + 1,
+                1,
+                actions.Count + 1,
+                seat,
+                action));
+            Assert.Equal(BelotActResult.Ok, original.Act(seat, action));
+            if (action.Type == BelotActionType.PlayCard
+                && action.Belote
+                && !BeloteWasRecorded(original, action.Card))
+            {
+                normalizedBelote = true;
+            }
+        }
+
+        var transcript = new DurableMultiplayerTranscriptDto(
+            DurableGameStateReplay.SchemaVersion,
+            PlayerPosition.South,
+            AllSeats,
+            false,
+            new[] { DurableGameStateReplay.CreateDeal(1, board) },
+            actions);
+        var json = DurableGameStateReplay.Serialize(transcript);
+        var replayed = DurableGameStateReplay.Replay(
+            DurableGameStateReplay.DeserializeMultiplayer(json));
+
+        AssertEquivalent(original, replayed);
+        Assert.Contains(actions, action =>
+            action.Kind == DurableGameActionKind.PlayCard && action.Belote);
+        Assert.Contains(actions, action =>
+            action.Kind == DurableGameActionKind.Announce
+            && action.Announcements is { Count: > 2 });
+    }
+
+    [Fact]
     public void StrictCodecRejectsUnsupportedAndMalformedTranscripts()
     {
         var action = DurableGameStateReplay.CreateAction(
@@ -276,6 +467,9 @@ public sealed class DurableGameStateReplayTests
                     "\"schemaVersion\":1",
                     "\"schemaVersion\":1,\"schemaVersion\":1",
                     StringComparison.Ordinal)));
+        Assert.Throws<DurableGameStateReplayException>(
+            () => DurableGameStateReplay.Validate(
+                transcript with { ManualRoundProgression = true }));
     }
 
     [Fact]
@@ -363,6 +557,57 @@ public sealed class DurableGameStateReplayTests
                 view.BeloteCards.Contains(view.PlayableCards.First())),
             _ => throw new InvalidOperationException("No action is available."),
         };
+    }
+
+    private static void RecordBoundaryAction(
+        TeamMatchCoreCoordinator coordinator,
+        TeamMatchSeatActionBoundary boundary,
+        int table,
+        List<DurableGameActionDto> actions,
+        BidType openingBid = BidType.Pass,
+        string humanUserId = "human")
+    {
+        var seat = coordinator.GetSeatView(table, PlayerPosition.South).ToMove;
+        var view = coordinator.GetSeatView(table, seat);
+        var action = view.Decision switch
+        {
+            BelotDecision.Bid => BelotAction.Bid(
+                view.Bids.Count == 0 ? openingBid : BidType.Pass),
+            BelotDecision.Announce => BelotAction.Declare(null),
+            BelotDecision.PlayCard => BelotAction.PlayCard(
+                view.PlayableCards[0],
+                view.BeloteCards.Contains(view.PlayableCards[0])),
+            _ => throw new InvalidOperationException("No action is available."),
+        };
+        var humanRevision = boundary.GetTableRevision(humanUserId, table, seat);
+        var accepted = humanRevision.HasValue
+            ? boundary.Submit(
+                humanUserId,
+                table,
+                seat,
+                humanRevision.Value,
+                $"human-{actions.Count + 1}",
+                action)
+            : boundary.SubmitBotForTrustedCoordinator(
+                table,
+                seat,
+                boundary.GetTableRevisionForTrustedCoordinator(table),
+                action);
+        Assert.Equal(TeamMatchSeatActionStatus.Accepted, accepted.Status);
+        actions.Add(DurableGameStateReplay.CreateAction(
+            actions.Count + 1,
+            table,
+            accepted.TableRevision,
+            seat,
+            action));
+    }
+
+    private static bool BeloteWasRecorded(BelotMatch match, Card card)
+    {
+        var view = match.GetView(PlayerPosition.South);
+        return view.Tricks.SelectMany(trick => trick.Cards)
+            .Concat(view.CurrentTrick)
+            .Any(played => played.Card == card && played.Belote);
     }
 
     private static void RecordPassedDeal(

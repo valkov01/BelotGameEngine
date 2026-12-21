@@ -41,6 +41,27 @@ internal sealed record DurableGameActionDto(
     DurableGameCardDto? Card,
     bool Belote);
 
+/// <summary>The controller represented by a Team Match seat after a live ownership change.</summary>
+internal enum DurableTeamMatchSeatControllerKind
+{
+    Unassigned = 1,
+    Bot = 2,
+    Human = 3,
+}
+
+/// <summary>
+/// One ordered Team Match seat ownership change after an accepted action sequence.
+/// A boundary revoke/assign increments the table revision; assigning a bot does not.
+/// </summary>
+internal sealed record DurableTeamMatchSeatOwnershipChangeDto(
+    int SchemaVersion,
+    long AfterActionSequence,
+    int Table,
+    long TableRevision,
+    PlayerPosition Seat,
+    DurableTeamMatchSeatControllerKind Controller,
+    long RevisionIncrement);
+
 /// <summary>Replay input for one ordinary multiplayer table.</summary>
 internal sealed record DurableMultiplayerTranscriptDto(
     int SchemaVersion,
@@ -57,7 +78,10 @@ internal sealed record DurableTeamMatchTranscriptDto(
     PlayerPosition FirstToPlay,
     bool BarometerEnabled,
     IReadOnlyList<DurableCanonicalDealDto> Deals,
-    IReadOnlyList<DurableGameActionDto> Actions);
+    IReadOnlyList<DurableGameActionDto> Actions,
+    PlayerPosition InitialHumanSeatsTableOne = PlayerPosition.Unknown,
+    PlayerPosition InitialHumanSeatsTableTwo = PlayerPosition.Unknown,
+    IReadOnlyList<DurableTeamMatchSeatOwnershipChangeDto>? SeatOwnershipChanges = null);
 
 /// <summary>A malformed, unsupported, or non-replayable durable transcript.</summary>
 internal sealed class DurableGameStateReplayException : Exception
@@ -130,6 +154,7 @@ internal static class DurableGameStateReplay
                 DurableGameActionKind.Announce,
                 null,
                 action.Announces
+                    .Where(announcement => announcement is not null)
                     .Select(announcement =>
                         new DurableGameAnnouncementDto(
                             (int)announcement.Type,
@@ -220,10 +245,33 @@ internal static class DurableGameStateReplay
             transcript.FirstToPlay,
             transcript.BarometerEnabled);
         long[] tableRevisions = { 0, 0 };
+        var tableHumanSeats = new[]
+        {
+            transcript.InitialHumanSeatsTableOne,
+            transcript.InitialHumanSeatsTableTwo,
+        };
+        coordinator.SetHumanSeats(1, tableHumanSeats[0]);
+        coordinator.SetHumanSeats(2, tableHumanSeats[1]);
+        var ownershipChanges = transcript.SeatOwnershipChanges ?? Array.Empty<DurableTeamMatchSeatOwnershipChangeDto>();
+        var ownershipIndex = 0;
 
         foreach (var encoded in transcript.Actions)
         {
+            ApplyOwnershipChangesThrough(
+                encoded.Sequence - 1,
+                ownershipChanges,
+                ref ownershipIndex,
+                coordinator,
+                tableHumanSeats,
+                tableRevisions);
             var tableIndex = encoded.Table - 1;
+            var expectedRevision = tableRevisions[tableIndex] + 1;
+            if (encoded.TableRevision != expectedRevision)
+            {
+                throw new DurableGameStateReplayException(
+                    $"Action sequence {encoded.Sequence} has table revision {encoded.TableRevision}; expected {expectedRevision}.");
+            }
+
             var beforeRound = new[]
             {
                 coordinator.GetSeatView(1, PlayerPosition.South),
@@ -243,12 +291,6 @@ internal static class DurableGameStateReplay
                 });
 
             tableRevisions[tableIndex]++;
-            if (encoded.TableRevision != tableRevisions[tableIndex])
-            {
-                throw new DurableGameStateReplayException(
-                    $"Action sequence {encoded.Sequence} has table revision {encoded.TableRevision}; expected {tableRevisions[tableIndex]}.");
-            }
-
             var otherTableIndex = 1 - tableIndex;
             var beforeOther = beforeRound[otherTableIndex];
             var afterOther = coordinator.GetSeatView(otherTableIndex + 1, PlayerPosition.South);
@@ -259,6 +301,13 @@ internal static class DurableGameStateReplay
             }
         }
 
+        ApplyOwnershipChangesThrough(
+            transcript.Actions.Count,
+            ownershipChanges,
+            ref ownershipIndex,
+            coordinator,
+            tableHumanSeats,
+            tableRevisions);
         return coordinator;
     }
 
@@ -268,6 +317,12 @@ internal static class DurableGameStateReplay
         ValidateSchema(transcript.SchemaVersion, "multiplayer transcript");
         ValidateFirstToPlay(transcript.FirstToPlay);
         ValidateHumanSeats(transcript.HumanSeats);
+        if (transcript.ManualRoundProgression)
+        {
+            throw new DurableGameStateReplayException(
+                "Manual ordinary multiplayer round progression is not faithfully represented by durable replay.");
+        }
+
         ValidateDeals(transcript.Deals);
         ValidateActions(transcript.Actions, teamMatch: false);
     }
@@ -277,6 +332,8 @@ internal static class DurableGameStateReplay
         ArgumentNullException.ThrowIfNull(transcript);
         ValidateSchema(transcript.SchemaVersion, "Team Match transcript");
         ValidateFirstToPlay(transcript.FirstToPlay);
+        ValidateHumanSeats(transcript.InitialHumanSeatsTableOne);
+        ValidateHumanSeats(transcript.InitialHumanSeatsTableTwo);
         if (transcript.ScheduledDeals is < 4 or > 20)
         {
             throw new DurableGameStateReplayException("Team Match scheduledDeals must be from 4 to 20.");
@@ -284,6 +341,7 @@ internal static class DurableGameStateReplay
 
         ValidateDeals(transcript.Deals);
         ValidateActions(transcript.Actions, teamMatch: true);
+        ValidateSeatOwnershipChanges(transcript.SeatOwnershipChanges, transcript.Actions.Count);
     }
 
     private static void Apply(BelotMatch match, DurableGameActionDto encoded)
@@ -331,7 +389,7 @@ internal static class DurableGameStateReplay
                 : throw new DurableGameStateReplayException(
                     $"Action sequence {action.Sequence} is not a bid decision."),
             DurableGameActionKind.Announce => view.Decision == BelotDecision.Announce
-                ? DecodeAnnouncements(action, view)
+                ? DecodeAnnouncements(action)
                 : throw new DurableGameStateReplayException(
                     $"Action sequence {action.Sequence} is not an announcement decision."),
             DurableGameActionKind.PlayCard => view.Decision == BelotDecision.PlayCard
@@ -342,23 +400,13 @@ internal static class DurableGameStateReplay
                 $"Action sequence {action.Sequence} has unsupported kind {action.Kind}."),
         };
 
-    private static BelotAction DecodeAnnouncements(DurableGameActionDto action, BelotSeatView view)
+    private static BelotAction DecodeAnnouncements(DurableGameActionDto action)
     {
-        var available = view.AvailableAnnounces.ToList();
         var announcements = new List<Announce>(action.Announcements!.Count);
         foreach (var encoded in action.Announcements)
         {
             var card = DecodeCard(encoded.Card);
             var type = (AnnounceType)encoded.Type;
-            var offered = available.FindIndex(
-                announcement => announcement.Type == type && announcement.Card == card);
-            if (offered < 0)
-            {
-                throw new DurableGameStateReplayException(
-                    $"Action sequence {action.Sequence} contains an unoffered or duplicate declaration.");
-            }
-
-            available.RemoveAt(offered);
             announcements.Add(new Announce(type, card));
         }
 
@@ -368,14 +416,41 @@ internal static class DurableGameStateReplay
     private static BelotAction DecodePlayCard(DurableGameActionDto action, BelotSeatView view)
     {
         var card = DecodeCard(action.Card!);
-        if (!view.PlayableCards.Contains(card)
-            || (action.Belote && !view.BeloteCards.Contains(card)))
+        if (!view.PlayableCards.Contains(card))
         {
             throw new DurableGameStateReplayException(
-                $"Action sequence {action.Sequence} contains an illegal card or belote claim.");
+                $"Action sequence {action.Sequence} contains an illegal card.");
         }
 
         return BelotAction.PlayCard(card, action.Belote);
+    }
+
+    private static void ApplyOwnershipChangesThrough(
+        long afterActionSequence,
+        IReadOnlyList<DurableTeamMatchSeatOwnershipChangeDto> changes,
+        ref int index,
+        TeamMatchCoreCoordinator coordinator,
+        PlayerPosition[] humanSeats,
+        long[] tableRevisions)
+    {
+        while (index < changes.Count
+               && changes[index].AfterActionSequence <= afterActionSequence)
+        {
+            var change = changes[index++];
+            var tableIndex = change.Table - 1;
+            var revision = tableRevisions[tableIndex] + change.RevisionIncrement;
+            if (change.TableRevision != revision)
+            {
+                throw new DurableGameStateReplayException(
+                    $"Team Match ownership change after action {change.AfterActionSequence} has table revision {change.TableRevision}; expected {revision}.");
+            }
+
+            tableRevisions[tableIndex] = revision;
+            humanSeats[tableIndex] = change.Controller == DurableTeamMatchSeatControllerKind.Bot
+                ? humanSeats[tableIndex] & ~change.Seat
+                : humanSeats[tableIndex] | change.Seat;
+            coordinator.SetHumanSeats(change.Table, humanSeats[tableIndex]);
+        }
     }
 
     private static Card DecodeCard(DurableGameCardDto card)
@@ -580,6 +655,50 @@ internal static class DurableGameStateReplay
         }
     }
 
+    private static void ValidateSeatOwnershipChanges(
+        IReadOnlyList<DurableTeamMatchSeatOwnershipChangeDto>? changes,
+        int actionCount)
+    {
+        if (changes is null)
+        {
+            return;
+        }
+
+        long previousActionSequence = 0;
+        for (var index = 0; index < changes.Count; index++)
+        {
+            var change = changes[index]
+                ?? throw new DurableGameStateReplayException(
+                    $"Team Match ownership change {index + 1} is null.");
+            ValidateSchema(change.SchemaVersion, $"Team Match ownership change {index + 1}");
+            if (change.AfterActionSequence < previousActionSequence
+                || change.AfterActionSequence < 0
+                || change.AfterActionSequence > actionCount)
+            {
+                throw new DurableGameStateReplayException(
+                    "Team Match ownership changes must be ordered after valid action sequences.");
+            }
+
+            previousActionSequence = change.AfterActionSequence;
+            if (change.Table is < 1 or > 2
+                || !IsSingleSeat((int)change.Seat)
+                || !Enum.IsDefined(change.Controller)
+                || change.TableRevision < 0
+                || change.RevisionIncrement is < 0 or > 1)
+            {
+                throw new DurableGameStateReplayException(
+                    $"Team Match ownership change {index + 1} is malformed.");
+            }
+
+            var expectedIncrement = change.Controller == DurableTeamMatchSeatControllerKind.Bot ? 0L : 1L;
+            if (change.RevisionIncrement != expectedIncrement)
+            {
+                throw new DurableGameStateReplayException(
+                    $"Team Match ownership change {index + 1} has an unsupported revision increment.");
+            }
+        }
+    }
+
     private static void ValidateActionShape(DurableGameActionDto action)
     {
         switch (action.Kind)
@@ -602,10 +721,7 @@ internal static class DurableGameStateReplay
                     || action.Announcements is null
                     || action.Card is not null
                     || action.Belote
-                    || action.Announcements.Any(announcement =>
-                        announcement is null
-                        || announcement.Type is < byte.MinValue or > byte.MaxValue
-                        || !Enum.IsDefined((AnnounceType)announcement.Type)))
+                    || action.Announcements.Any(announcement => announcement is null))
                 {
                     throw new DurableGameStateReplayException(
                         $"Action sequence {action.Sequence} has malformed announcements.");
