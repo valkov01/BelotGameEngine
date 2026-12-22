@@ -235,7 +235,14 @@ internal static class DurableGameStateReplay
         return match;
     }
 
-    internal static TeamMatchCoreCoordinator Replay(DurableTeamMatchTranscriptDto transcript)
+    internal static TeamMatchCoreCoordinator Replay(DurableTeamMatchTranscriptDto transcript) =>
+        Replay(transcript, out _, out _, out _);
+
+    internal static TeamMatchCoreCoordinator Replay(
+        DurableTeamMatchTranscriptDto transcript,
+        out long[] tableRevisions,
+        out PlayerPosition[] tableHumanSeats,
+        out PlayerPosition[] vacancies)
     {
         Validate(transcript);
         var deals = DecodeDeals(transcript.Deals);
@@ -244,8 +251,9 @@ internal static class DurableGameStateReplay
             deals.OrderBy(pair => pair.Key).Select(pair => (IReadOnlyList<Card>)pair.Value).ToArray(),
             transcript.FirstToPlay,
             transcript.BarometerEnabled);
-        long[] tableRevisions = { 0, 0 };
-        var tableHumanSeats = new[]
+        tableRevisions = new long[2];
+        vacancies = new PlayerPosition[2];
+        tableHumanSeats = new[]
         {
             transcript.InitialHumanSeatsTableOne,
             transcript.InitialHumanSeatsTableTwo,
@@ -263,8 +271,14 @@ internal static class DurableGameStateReplay
                 ref ownershipIndex,
                 coordinator,
                 tableHumanSeats,
+                vacancies,
                 tableRevisions);
             var tableIndex = encoded.Table - 1;
+            if ((vacancies[tableIndex] & (PlayerPosition)encoded.Seat) != 0)
+            {
+                throw new DurableGameStateReplayException("An unassigned seat cannot act.");
+            }
+
             var expectedRevision = tableRevisions[tableIndex] + 1;
             if (encoded.TableRevision != expectedRevision)
             {
@@ -307,6 +321,7 @@ internal static class DurableGameStateReplay
             ref ownershipIndex,
             coordinator,
             tableHumanSeats,
+            vacancies,
             tableRevisions);
         return coordinator;
     }
@@ -431,6 +446,7 @@ internal static class DurableGameStateReplay
         ref int index,
         TeamMatchCoreCoordinator coordinator,
         PlayerPosition[] humanSeats,
+        PlayerPosition[] vacancies,
         long[] tableRevisions)
     {
         while (index < changes.Count
@@ -445,6 +461,17 @@ internal static class DurableGameStateReplay
                     $"Team Match ownership change after action {change.AfterActionSequence} has table revision {change.TableRevision}; expected {revision}.");
             }
 
+            // Vacancies are protected from bot play but have no controller.
+            var occupiedByHuman = (humanSeats[tableIndex] & ~vacancies[tableIndex] & change.Seat) != 0;
+            if (coordinator.IsFinished
+                || occupiedByHuman != (change.Controller == DurableTeamMatchSeatControllerKind.Unassigned))
+            {
+                throw new DurableGameStateReplayException("Unsupported Team Match controller transition.");
+            }
+
+            vacancies[tableIndex] = change.Controller == DurableTeamMatchSeatControllerKind.Unassigned
+                ? vacancies[tableIndex] | change.Seat
+                : vacancies[tableIndex] & ~change.Seat;
             tableRevisions[tableIndex] = revision;
             humanSeats[tableIndex] = change.Controller == DurableTeamMatchSeatControllerKind.Bot
                 ? humanSeats[tableIndex] & ~change.Seat
@@ -729,6 +756,12 @@ internal static class DurableGameStateReplay
 
                 foreach (var announcement in action.Announcements)
                 {
+                    // The engine normalizes unknown bytes. A wider integer could alias a real declaration.
+                    if (announcement.Type is < byte.MinValue or > byte.MaxValue)
+                    {
+                        throw new DurableGameStateReplayException("Announcement type is outside the byte range.");
+                    }
+
                     DecodeCard(announcement.Card);
                 }
 

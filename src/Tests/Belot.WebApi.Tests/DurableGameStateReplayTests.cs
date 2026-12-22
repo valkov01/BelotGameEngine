@@ -65,6 +65,15 @@ public sealed class DurableGameStateReplayTests
 
         var replayed = DurableGameStateReplay.Replay(decoded);
         AssertEquivalent(original, replayed);
+        var head = DurableReplayIntegrity.Capture(transcript);
+        var verified = DurableReplayIntegrity.VerifyMultiplayer(json, head);
+        Assert.Equal(actions.Count, verified.LastActionSequence);
+        Assert.Equal(actions.Count, verified.TableOne.Revision);
+        Assert.Equal(original.SouthNorthPoints, verified.TableOne.SouthNorthPoints);
+        Assert.Equal(original.EastWestPoints, verified.TableOne.EastWestPoints);
+        Assert.Equal(original.HangingPoints, verified.TableOne.HangingPoints);
+        Assert.Equal(AllSeats, verified.TableOne.HumanSeats);
+        Assert.Null(verified.TableTwo);
         Assert.Single(replayed.GetView(PlayerPosition.South).PreviousRounds);
         Assert.Equal(
             original.SouthNorthPoints,
@@ -113,6 +122,10 @@ public sealed class DurableGameStateReplayTests
         var partial = CreateTeamTranscript(boards, actions);
         var partialReplay = DurableGameStateReplay.Replay(partial);
         AssertEquivalent(original, partialReplay);
+        var partialHead = DurableReplayIntegrity.Capture(partial);
+        Assert.True(partialHead.TableOne.AwaitingBoundary);
+        Assert.False(partialHead.TableTwo!.AwaitingBoundary);
+        Assert.Equal(DurableReplayLifecycle.Active, partialHead.Lifecycle);
         Assert.Equal(4, partialReplay.GetRoundsPlayed(1));
         Assert.Equal(0, partialReplay.GetRoundsPlayed(2));
 
@@ -126,6 +139,23 @@ public sealed class DurableGameStateReplayTests
         Assert.False(original.IsAwaitingSharedBoundary(2));
         var complete = CreateTeamTranscript(boards, actions);
         var json = DurableGameStateReplay.Serialize(complete);
+        var head = DurableReplayIntegrity.Capture(complete);
+        var verified = DurableReplayIntegrity.VerifyTeamMatch(json, head);
+        Assert.Equal(DurableReplayLifecycle.Completed, verified.Lifecycle);
+        Assert.Equal(17, verified.TableOne.Revision);
+        Assert.Equal(16, verified.TableTwo!.Revision);
+        Assert.Equal(4, verified.AllowedDeals);
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyTeamMatch(json, partialHead));
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyTeamMatch(
+            json, head with { TableOne = head.TableOne with { Revision = 16 } }));
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyTeamMatch(
+            json, head with { AllowedDeals = 5 }));
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyTeamMatch(
+            json, head with { Lifecycle = DurableReplayLifecycle.Active }));
+        var afterCompletion = new DurableTeamMatchSeatOwnershipChangeDto(
+            1, actions.Count, 1, 17, PlayerPosition.South, DurableTeamMatchSeatControllerKind.Bot, 0);
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.Capture(
+            complete with { SeatOwnershipChanges = new[] { afterCompletion } }));
         var replayed = DurableGameStateReplay.Replay(
             DurableGameStateReplay.DeserializeTeamMatch(json));
         AssertEquivalent(original, replayed);
@@ -208,6 +238,13 @@ public sealed class DurableGameStateReplayTests
         AssertEquivalent(original, replayed);
         Assert.Equal(original.AllowedDeals, replayed.AllowedDeals);
         Assert.Equal(original.GetBoardForAudit(5), replayed.GetBoardForAudit(5));
+        var head = DurableReplayIntegrity.Capture(transcript);
+        var verified = DurableReplayIntegrity.VerifyTeamMatch(DurableGameStateReplay.Serialize(transcript), head);
+        Assert.Equal(5, verified.AllowedDeals);
+        Assert.Equal(revisions[0], verified.TableOne.Revision);
+        Assert.Equal(revisions[1], verified.TableTwo!.Revision);
+        Assert.Equal(original.GetHangingPoints(1), verified.TableOne.HangingPoints);
+        Assert.Equal(original.GetHangingPoints(2), verified.TableTwo.HangingPoints);
         Assert.NotEqual(
             PlayerPosition.Unknown,
             replayed.GetSeatView(1, PlayerPosition.South).ToMove);
@@ -317,6 +354,14 @@ public sealed class DurableGameStateReplayTests
             DurableGameStateReplay.DeserializeTeamMatch(json));
 
         Assert.Equal(6, boundary.GetTableRevision("replacement-owner", 1, PlayerPosition.South));
+        var head = DurableReplayIntegrity.Capture(transcript);
+        Assert.Equal(3, head.OwnershipChangeCount);
+        Assert.Equal(6, head.TableOne.Revision);
+        Assert.Equal(PlayerPosition.South, head.TableOne.HumanSeats);
+        Assert.Equal(PlayerPosition.Unknown, head.TableOne.VacantSeats);
+        Assert.Equal(head, DurableReplayIntegrity.VerifyTeamMatch(json, head));
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyTeamMatch(
+            json, head with { TableOne = head.TableOne with { HumanSeats = PlayerPosition.Unknown } }));
         Assert.Equal(new long[] { 6 }, actions.TakeLast(1).Select(action => action.TableRevision));
         AssertEquivalent(original, replayed);
     }
@@ -402,6 +447,17 @@ public sealed class DurableGameStateReplayTests
         Assert.Contains(actions, action =>
             action.Kind == DurableGameActionKind.Announce
             && action.Announcements is { Count: > 2 });
+        var head = DurableReplayIntegrity.Capture(transcript);
+        Assert.Equal(head, DurableReplayIntegrity.VerifyMultiplayer(json, head));
+        var announced = actions.First(a => a.Kind == DurableGameActionKind.Announce);
+        var unknown = announced.Announcements!.Last();
+        Assert.Equal(99, unknown.Type);
+        foreach (var invalid in new[] { -1, 256, 258, int.MaxValue })
+        {
+            var malformed = json.Replace("\"type\":99,", $"\"type\":{invalid},", StringComparison.Ordinal);
+            Assert.NotEqual(json, malformed);
+            Assert.Throws<DurableGameStateReplayException>(() => DurableGameStateReplay.DeserializeMultiplayer(malformed));
+        }
     }
 
     [Fact]
@@ -502,6 +558,152 @@ public sealed class DurableGameStateReplayTests
         var exception = Assert.Throws<DurableGameStateReplayException>(
             () => DurableGameStateReplay.Replay(correctRevision));
         Assert.Contains("belongs to South", exception.Message);
+    }
+
+    [Fact]
+    public void TrustedHeadBindsTheExactJournalEvenWhenEngineStateIsUnchanged()
+    {
+        var action = DurableGameStateReplay.CreateAction(
+            1, 1, 1, PlayerPosition.South, BelotAction.Bid(BidType.Pass));
+        var transcript = new DurableMultiplayerTranscriptDto(
+            DurableGameStateReplay.SchemaVersion,
+            PlayerPosition.South,
+            AllSeats,
+            false,
+            new[]
+            {
+                DurableGameStateReplay.CreateDeal(1, Card.AllCards),
+                DurableGameStateReplay.CreateDeal(2, Card.AllCards),
+            },
+            new[] { action });
+        var json = DurableGameStateReplay.Serialize(transcript);
+        var head = DurableReplayIntegrity.Capture(transcript);
+        var reordered = json.Replace(
+            "{\"schemaVersion\":1,\"firstToPlay\":1,",
+            "{ \"firstToPlay\":1, \"schemaVersion\":1,",
+            StringComparison.Ordinal);
+        Assert.NotEqual(json, reordered);
+        var verified = DurableReplayIntegrity.VerifyMultiplayer(reordered, head);
+        Assert.Equal(head, verified);
+        Assert.NotSame(head, verified);
+
+        // Fixed synthetic v1 vector. Review schema/rules compatibility before changing either digest.
+        Assert.Equal("9BE075D977C9780D8C34B8ABF2145C220C0754507F79D766967D1998D039496A", head.TranscriptDigest);
+        Assert.Equal("C25785B9C46083E18D0639A65E7E84E29AFBFC9852F1EFF9DEB9CAD4114A3876", head.StateDigest);
+        Assert.DoesNotContain("hand", JsonSerializer.Serialize(verified), StringComparison.OrdinalIgnoreCase);
+
+        var changed = transcript with
+        {
+            Deals = new[]
+            {
+                transcript.Deals[0],
+                DurableGameStateReplay.CreateDeal(2, Card.AllCards.Reverse()),
+            },
+        };
+        var other = DurableReplayIntegrity.Capture(changed);
+        Assert.Equal(head.StateDigest, other.StateDigest);
+        Assert.NotEqual(head.TranscriptDigest, other.TranscriptDigest);
+        foreach (var altered in new[]
+        {
+            changed,
+            transcript with { Actions = Array.Empty<DurableGameActionDto>() },
+            transcript with { Actions = new[] { action with { Bid = (int)BidType.Clubs } } },
+        })
+        {
+            var input = DurableGameStateReplay.Serialize(altered);
+            Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyMultiplayer(input, head));
+        }
+
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyMultiplayer(json, null!));
+        foreach (var wrong in new[]
+        {
+            head with { SchemaVersion = 2 },
+            head with { RulesVersion = "unsupported" },
+            head with { LastActionSequence = 0 },
+            head with { StateDigest = head.TranscriptDigest },
+            head with { Lifecycle = (DurableReplayLifecycle)99 },
+            head with { TableOne = head.TableOne with { SouthNorthPoints = 1 } },
+        })
+        {
+            Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyMultiplayer(json, wrong));
+        }
+    }
+
+    [Fact]
+    public void VerifiedOrdinaryReplaySupportsNaturalCompletionOnly()
+    {
+        var board = DeclarationBoard();
+        var live = new BelotMatch(new BelotMatchOptions
+        {
+            FirstToPlay = PlayerPosition.South,
+            HumanSeats = AllSeats,
+            DealOrderProvider = _ => board,
+        });
+        live.Start();
+        var actions = new List<DurableGameActionDto>();
+        while (!live.IsFinished && actions.Count < 2000)
+        {
+            var next = NextAction(live);
+            actions.Add(DurableGameStateReplay.CreateAction(
+                actions.Count + 1, 1, actions.Count + 1, live.ToMove, next));
+            Assert.Equal(BelotActResult.Ok, live.Act(live.ToMove, next));
+        }
+
+        Assert.True(live.IsFinished);
+        var transcript = new DurableMultiplayerTranscriptDto(
+            DurableGameStateReplay.SchemaVersion,
+            PlayerPosition.South,
+            AllSeats,
+            false,
+            Enumerable.Range(1, live.RoundsPlayed).Select(n => DurableGameStateReplay.CreateDeal(n, board)).ToArray(),
+            actions);
+        var head = DurableReplayIntegrity.Capture(transcript);
+        var json = DurableGameStateReplay.Serialize(transcript);
+        var actual = DurableReplayIntegrity.VerifyMultiplayer(json, head);
+        Assert.Equal(DurableReplayLifecycle.Completed, actual.Lifecycle);
+        Assert.Equal(live.RoundsPlayed, actual.TableOne.RoundsPlayed);
+        Assert.Equal(live.SouthNorthPoints, actual.TableOne.SouthNorthPoints);
+        Assert.Equal(live.EastWestPoints, actual.TableOne.EastWestPoints);
+        AssertEquivalent(live, DurableGameStateReplay.Replay(transcript));
+        var stopped = json.Insert(1, "\"stopped\":true,");
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyMultiplayer(stopped, head));
+    }
+
+    [Fact]
+    public void RosterTailTracksVacantSeatsAndRejectsImpossibleTransitions()
+    {
+        var revoke = new DurableTeamMatchSeatOwnershipChangeDto(
+            1, 0, 1, 1, PlayerPosition.West, DurableTeamMatchSeatControllerKind.Unassigned, 1);
+        var transcript = CreateTeamTranscript(CreateExplicitBoards(4), Array.Empty<DurableGameActionDto>()) with
+        {
+            InitialHumanSeatsTableOne = PlayerPosition.West,
+            SeatOwnershipChanges = new[] { revoke },
+        };
+        var head = DurableReplayIntegrity.Capture(transcript);
+        Assert.Equal(0, head.LastActionSequence);
+        Assert.Equal(1, head.TableOne.Revision);
+        Assert.Equal(PlayerPosition.West, head.TableOne.VacantSeats);
+        Assert.Equal(PlayerPosition.Unknown, head.TableOne.HumanSeats);
+        Assert.Equal(head, DurableReplayIntegrity.VerifyTeamMatch(DurableGameStateReplay.Serialize(transcript), head));
+        var pass = DurableGameStateReplay.CreateAction(1, 1, 2, PlayerPosition.West, BelotAction.Bid(BidType.Pass));
+        var assign = revoke with { TableRevision = 2, Controller = DurableTeamMatchSeatControllerKind.Human };
+        foreach (var invalid in new[]
+        {
+            transcript with { InitialHumanSeatsTableOne = PlayerPosition.Unknown },
+            transcript with { SeatOwnershipChanges = new[] { revoke, revoke with { TableRevision = 2 } } },
+            transcript with { SeatOwnershipChanges = new[] { assign with { TableRevision = 1 } } },
+            transcript with { Actions = new[] { pass } },
+        })
+        {
+            Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.Capture(invalid));
+        }
+
+        var replaced = transcript with { SeatOwnershipChanges = new[] { revoke, assign } };
+        var replacementHead = DurableReplayIntegrity.Capture(replaced);
+        Assert.Equal(2, replacementHead.TableOne.Revision);
+        Assert.Equal(PlayerPosition.West, replacementHead.TableOne.HumanSeats);
+        Assert.Throws<DurableGameStateReplayException>(() => DurableReplayIntegrity.VerifyTeamMatch(
+            DurableGameStateReplay.Serialize(transcript), replacementHead));
     }
 
     private static Card[] DeclarationBoard()
