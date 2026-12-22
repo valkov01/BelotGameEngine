@@ -151,7 +151,7 @@ public sealed class MultiplayerPrestartRepositoryTests
             (room, user) => coordinated.RotateMultiplayerAsync(room, user),
             (user, credential) => coordinated.RedeemMultiplayerAsync(user, credential, true),
             clock);
-        await ExerciseStartRollbackAsync(dataSource, first, coordinated);
+        await ExerciseStartRollbackAsync(dataSource, coordinatedRooms, coordinated);
         var departureClock = new CoordinatedMultiplayerStartTests.Clock();
         var departureRooms = new PostgresMultiplayerRoomRepository(dataSource, departureClock);
         var departureRegistry = new PostgresLobbyInvitationRegistry(dataSource, CoordinatedMultiplayerStartTests.Settings(), departureClock.Read, new SecureLobbyInvitationRandom());
