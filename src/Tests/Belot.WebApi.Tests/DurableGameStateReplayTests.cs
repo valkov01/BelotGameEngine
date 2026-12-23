@@ -9,7 +9,7 @@ using Belot.Engine.Players;
 
 using Xunit;
 
-public sealed class DurableGameStateReplayTests
+public sealed partial class DurableGameStateReplayTests
 {
     private static readonly PlayerPosition AllSeats =
         PlayerPosition.South | PlayerPosition.East | PlayerPosition.North | PlayerPosition.West;

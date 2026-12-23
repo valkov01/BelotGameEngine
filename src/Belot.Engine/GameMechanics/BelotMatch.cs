@@ -30,7 +30,7 @@
     /// </para>
     /// <para>Not thread-safe: drive a match from one thread at a time.</para>
     /// </summary>
-    public sealed class BelotMatch
+    public sealed partial class BelotMatch
     {
         public const int PointsToWin = 151;
 
