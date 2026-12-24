@@ -16,6 +16,8 @@ public enum MultiplayerRoomStatus
     WaitingForPlayers,
     Starting,
     Started,
+    Cancelled,
+    Expired,
 }
 
 public sealed record MultiplayerSeat(
@@ -202,7 +204,7 @@ public interface ISeatAssignmentService
 
 }
 
-internal sealed class InMemoryMultiplayerRoomRepository : IMultiplayerRoomRepository
+internal sealed partial class InMemoryMultiplayerRoomRepository : IMultiplayerRoomRepository, IMultiplayerPrestartRepository
 {
     internal static readonly PlayerPosition[] SeatsInEngineOrder =
     {
@@ -259,6 +261,12 @@ internal sealed class InMemoryMultiplayerRoomRepository : IMultiplayerRoomReposi
         lock (this.sync)
         {
             this.rooms.TryGetValue(roomId, out var room);
+            if (room is null && this.prestartRooms.TryGetValue(roomId, out var prestart)
+                && prestart.Status == MultiplayerRoomStatus.Started)
+            {
+                room = MultiplayerPrestartRules.ToGameplayRoom(prestart);
+            }
+
             return ValueTask.FromResult(room);
         }
     }
@@ -271,9 +279,14 @@ internal sealed class InMemoryMultiplayerRoomRepository : IMultiplayerRoomReposi
         cancellationToken.ThrowIfCancellationRequested();
         lock (this.sync)
         {
-            var membership = this.rooms.TryGetValue(roomId, out var room)
-                ? room.Members.FirstOrDefault(member => string.Equals(member.UserId, userId, StringComparison.Ordinal))
-                : null;
+            this.rooms.TryGetValue(roomId, out var room);
+            if (room is null && this.prestartRooms.TryGetValue(roomId, out var prestart)
+                && prestart.Status == MultiplayerRoomStatus.Started)
+            {
+                room = MultiplayerPrestartRules.ToGameplayRoom(prestart);
+            }
+
+            var membership = room?.Members.FirstOrDefault(member => string.Equals(member.UserId, userId, StringComparison.Ordinal));
             return ValueTask.FromResult(membership);
         }
     }

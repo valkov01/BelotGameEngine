@@ -19,6 +19,8 @@
             PlayerPosition lastTrickWinner)
         {
             var result = new RoundResult(contract);
+            var announcePoints = new int[announces.Count];
+            var contractMultiplier = contract.Type.HasFlag(BidType.NoTrumps) ? 2 : 1;
 
             // Sum all active announce points
             for (var i = 0; i < announces.Count; i++)
@@ -29,51 +31,59 @@
                     continue;
                 }
 
+                announcePoints[i] = announce.Value * contractMultiplier;
                 if (announce.Player == PlayerPosition.South || announce.Player == PlayerPosition.North)
                 {
-                    result.SouthNorthTotalInRoundPoints += announce.Value;
+                    result.SouthNorthAnnouncePoints += announcePoints[i];
                 }
                 else if (announce.Player == PlayerPosition.East || announce.Player == PlayerPosition.West)
                 {
-                    result.EastWestTotalInRoundPoints += announce.Value;
+                    result.EastWestAnnouncePoints += announcePoints[i];
                 }
             }
 
-            // Sum all south-north points
-            result.SouthNorthTotalInRoundPoints += SumCardValues(southNorthTricks, contract.Type);
+            result.AnnouncePoints = announcePoints;
+
+            // Sum trick points, including the last ten, using the no-trumps multiplier.
+            result.SouthNorthTrickPoints = SumCardValues(southNorthTricks, contract.Type) * contractMultiplier;
             if (lastTrickWinner == PlayerPosition.South || lastTrickWinner == PlayerPosition.North)
             {
-                // Last 10
-                result.SouthNorthTotalInRoundPoints += 10;
+                result.SouthNorthTrickPoints += 10 * contractMultiplier;
             }
 
-            // Sum all east-west points
-            result.EastWestTotalInRoundPoints += SumCardValues(eastWestTricks, contract.Type);
+            result.EastWestTrickPoints = SumCardValues(eastWestTricks, contract.Type) * contractMultiplier;
             if (lastTrickWinner == PlayerPosition.East || lastTrickWinner == PlayerPosition.West)
             {
-                // Last 10
-                result.EastWestTotalInRoundPoints += 10;
-            }
-
-            // Double no trump points
-            if (contract.Type.HasFlag(BidType.NoTrumps))
-            {
-                result.SouthNorthTotalInRoundPoints *= 2;
-                result.EastWestTotalInRoundPoints *= 2;
+                result.EastWestTrickPoints += 10 * contractMultiplier;
             }
 
             // 9 points for no tricks
             if (southNorthTricks.Count == 0)
             {
-                result.EastWestTotalInRoundPoints += 90;
+                result.EastWestCapotPoints = 90;
                 result.NoTricksForOneOfTheTeams = true;
             }
 
             if (eastWestTricks.Count == 0)
             {
-                result.SouthNorthTotalInRoundPoints += 90;
+                result.SouthNorthCapotPoints = 90;
                 result.NoTricksForOneOfTheTeams = true;
             }
+
+            result.SouthNorthTotalInRoundPoints =
+                result.SouthNorthAnnouncePoints + result.SouthNorthTrickPoints + result.SouthNorthCapotPoints;
+            result.EastWestTotalInRoundPoints =
+                result.EastWestAnnouncePoints + result.EastWestTrickPoints + result.EastWestCapotPoints;
+
+            var declarersWon = contract.Player == PlayerPosition.South || contract.Player == PlayerPosition.North
+                ? result.SouthNorthTotalInRoundPoints > result.EastWestTotalInRoundPoints
+                : result.EastWestTotalInRoundPoints > result.SouthNorthTotalInRoundPoints;
+            result.ContractOutcome =
+                result.SouthNorthTotalInRoundPoints == result.EastWestTotalInRoundPoints
+                    ? RoundContractOutcome.Hanging
+                    : declarersWon
+                        ? RoundContractOutcome.Successful
+                        : RoundContractOutcome.Unsuccessful;
 
             // Check if game is inside or hanging
             if (contract.Type.HasFlag(BidType.Double) || contract.Type.HasFlag(BidType.ReDouble))

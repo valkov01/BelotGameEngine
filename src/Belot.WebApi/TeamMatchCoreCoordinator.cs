@@ -27,6 +27,8 @@ internal sealed class TeamMatchCoreCoordinator
 
     private readonly BelotMatch[] tables;
 
+    private readonly bool explicitCanonicalBoards;
+
     /// <summary>
     /// Production default: secure, unpredictable canonical deal permutations.
     /// Neither the shuffle RNG nor the full deals may be exposed in public views.
@@ -35,7 +37,7 @@ internal sealed class TeamMatchCoreCoordinator
         int scheduledDeals,
         PlayerPosition firstBidder = PlayerPosition.South,
         bool barometerEnabled = true)
-        : this(scheduledDeals, null, firstBidder, barometerEnabled)
+        : this(scheduledDeals, null, firstBidder, barometerEnabled, null)
     {
     }
 
@@ -48,7 +50,20 @@ internal sealed class TeamMatchCoreCoordinator
         int deckSeed,
         PlayerPosition firstBidder = PlayerPosition.South,
         bool barometerEnabled = true)
-        : this(scheduledDeals, (int?)deckSeed, firstBidder, barometerEnabled)
+        : this(scheduledDeals, deckSeed, firstBidder, barometerEnabled, null)
+    {
+    }
+
+    /// <summary>
+    /// Replay-only constructor. Boards are exact, contiguous, server-owned 32-card orders;
+    /// production creation continues to use the constructors above.
+    /// </summary>
+    internal TeamMatchCoreCoordinator(
+        int scheduledDeals,
+        IReadOnlyList<IReadOnlyList<Card>> canonicalDeals,
+        PlayerPosition firstBidder = PlayerPosition.South,
+        bool barometerEnabled = true)
+        : this(scheduledDeals, null, firstBidder, barometerEnabled, canonicalDeals)
     {
     }
 
@@ -56,13 +71,25 @@ internal sealed class TeamMatchCoreCoordinator
         int scheduledDeals,
         int? deterministicDeckSeed,
         PlayerPosition firstBidder,
-        bool barometerEnabled)
+        bool barometerEnabled,
+        IReadOnlyList<IReadOnlyList<Card>>? canonicalDeals)
     {
         this.schedule = new TeamMatchDealSchedule(scheduledDeals);
         this.barometerEnabled = barometerEnabled;
+        this.explicitCanonicalBoards = canonicalDeals is not null;
         if (deterministicDeckSeed.HasValue)
         {
             this.deterministicDeck = new Deck(new Random(deterministicDeckSeed.Value));
+        }
+
+        if (canonicalDeals is not null)
+        {
+            for (var index = 0; index < canonicalDeals.Count; index++)
+            {
+                var board = canonicalDeals[index]?.ToArray()
+                    ?? throw new ArgumentException("A canonical deal cannot be null.", nameof(canonicalDeals));
+                this.canonicalBoards.Add(index + 1, board);
+            }
         }
 
         // Each table has its own deck, hands and score state. The provider returns
@@ -89,6 +116,20 @@ internal sealed class TeamMatchCoreCoordinator
     public int AllowedDeals => this.schedule.AllowedDeals;
 
     public bool IsFinished => this.schedule.IsFinished;
+
+    /// <summary>
+    /// Declares which seats of one table are not automatic bots (people, or empty seats awaiting
+    /// a replacement). The engine waits for such a seat's card even when it is the only legal
+    /// one, unless it is the seat's last card; bot seats keep playing forced cards by themselves.
+    /// Seats start unprotected, so call this whenever a table's roster changes.
+    /// </summary>
+    internal void SetHumanSeats(int table, PlayerPosition humanSeats)
+    {
+        lock (this.gate)
+        {
+            this.GetTable(table).SetHumanSeats(humanSeats);
+        }
+    }
 
     /// <summary>
     /// Public-data-only comparison projection. Future REST/SignalR handlers MUST
@@ -179,6 +220,19 @@ internal sealed class TeamMatchCoreCoordinator
         }
     }
 
+    internal IReadOnlyList<BelotRoundRecord> GetRoundsForAudit(int table)
+    {
+        lock (this.gate)
+        {
+            if (!this.schedule.IsFinished)
+            {
+                throw new InvalidOperationException("The complete audit record is available after match completion.");
+            }
+
+            return this.GetTable(table).GetRecord().Rounds.ToArray();
+        }
+    }
+
     private BelotMatch GetTable(int table) => table switch
     {
         1 => this.tables[0],
@@ -193,6 +247,14 @@ internal sealed class TeamMatchCoreCoordinator
             if (roundNumber < 1)
             {
                 throw new ArgumentOutOfRangeException(nameof(roundNumber));
+            }
+
+            if (this.explicitCanonicalBoards)
+            {
+                return this.canonicalBoards.TryGetValue(roundNumber, out var supplied)
+                    ? supplied
+                    : throw new InvalidOperationException(
+                        $"Canonical deal {roundNumber} is missing from the replay transcript.");
             }
 
             // Generate every missing intermediate board exactly once, even when

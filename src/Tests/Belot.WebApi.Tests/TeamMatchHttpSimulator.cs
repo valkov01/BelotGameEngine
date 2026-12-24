@@ -32,44 +32,74 @@ internal sealed class TeamMatchHttpSimulator
 
     private readonly ITestOutputHelper output;
 
-    public TeamMatchHttpSimulator(HttpClient client, ITestOutputHelper output)
+    private readonly Func<string, TeamMatchCoreCoordinator?> coordinator;
+
+    public TeamMatchHttpSimulator(
+        HttpClient client,
+        ITestOutputHelper output,
+        Func<string, TeamMatchCoreCoordinator?>? coordinator = null)
     {
         this.client = client;
         this.output = output;
+        this.coordinator = coordinator ?? (_ => null);
     }
 
-    public async Task<TeamMatchSimulationAudit> RunAsync(TeamMatchSimulationScenario scenario)
+    public Task<TeamMatchSimulationAudit> RunAsync(
+        TeamMatchSimulationScenario scenario) =>
+        this.RunCoreAsync(scenario, useV2: false);
+
+    public Task<TeamMatchSimulationAudit> RunV2Async(
+        TeamMatchSimulationScenario scenario) =>
+        this.RunCoreAsync(scenario, useV2: true);
+
+    private async Task<TeamMatchSimulationAudit> RunCoreAsync(
+        TeamMatchSimulationScenario scenario,
+        bool useV2)
     {
         var stopwatch = Stopwatch.StartNew();
-        var setup = await this.CreateAndStartAsync(scenario);
+        var setup = await this.CreateAndStartAsync(scenario, useV2);
         var counters = new TeamMatchActionCounters();
         var expectedRows = new List<ExpectedComparedDeal>();
         var releaseRows = new List<TeamMatchDealAudit>();
         var completedAtLeastOnce = false;
         var safety = 0;
 
-        while (!setup.Snapshots.Values.All(snapshot => snapshot.State.IsFinished))
+        while (!setup.Coordinator!.IsFinished)
         {
             var dealNumber = expectedRows.Count + 1;
             Assert.True(++safety <= 64, $"Scenario {scenario.Name} exceeded its deal bound.");
 
-            var firstTable = scenario.TableFinishesFirst(1, dealNumber) ? 1 : 2;
-            var secondTable = firstTable == 1 ? 2 : 1;
-            var firstToPlay = await this.RefreshFirstToPlayAsync(setup, dealNumber);
-            Assert.Equal(firstToPlay[1], firstToPlay[2]);
+            if (scenario.HumanCount == 1)
+            {
+                await this.AssertUnpairedResultsAsync(setup, expectedRows);
+                await this.DriveTableOneDealAsync(setup, 1, dealNumber, counters);
+                await this.WaitForAutonomousTableAsync(setup, 2, dealNumber);
+            }
+            else
+            {
+                var firstTable = scenario.TableFinishesFirst(1, dealNumber) ? 1 : 2;
+                var secondTable = firstTable == 1 ? 2 : 1;
+                var firstToPlay = await this.RefreshFirstToPlayAsync(setup, dealNumber);
+                Assert.Equal(firstToPlay[1], firstToPlay[2]);
 
-            await this.DriveTableOneDealAsync(setup, firstTable, dealNumber, counters);
-            await this.AssertOneTableAheadAsync(
-                setup, firstTable, secondTable, dealNumber, expectedRows);
+                await this.DriveTableOneDealAsync(setup, firstTable, dealNumber, counters);
+                await this.AssertOneTableAheadAsync(
+                    setup, firstTable, secondTable, dealNumber, expectedRows);
+                await this.DriveTableOneDealAsync(setup, secondTable, dealNumber, counters);
+            }
 
-            await this.DriveTableOneDealAsync(setup, secondTable, dealNumber, counters);
             setup.Snapshots = await this.RefreshSnapshotsAsync(setup);
             var table1 = this.Round(setup, 1, dealNumber);
             var table2 = this.Round(setup, 2, dealNumber);
             Assert.Equal(table1.RoundNumber, table2.RoundNumber);
             Assert.Equal(dealNumber, table1.RoundNumber);
 
-            this.AssertIdenticalBoard(table1, table2, dealNumber);
+            this.AssertIdenticalBoard(
+                setup,
+                table1,
+                table2,
+                dealNumber,
+                scenario.HumanCount == 1);
             var expected = ExpectedComparedDeal.Create(
                 dealNumber,
                 table1,
@@ -115,35 +145,19 @@ internal sealed class TeamMatchHttpSimulator
         return audit;
     }
 
-    public async Task AssertUnsupportedAllBotTableAsync(TeamMatchSimulationScenario scenario)
-    {
-        Assert.Equal(1, scenario.HumanCount);
-        var setup = await this.CreateLobbyAsync(scenario);
-        foreach (var seat in AllSeats.Except(
-                     new[] { (scenario.HumanSeats()[0].Table, scenario.HumanSeats()[0].Seat) }))
-        {
-            using var bot = await this.SendAsync(
-                HttpMethod.Post,
-                setup.Root + "/bots",
-                setup.Host,
-                new { table = seat.Table, seat = seat.Seat, botProfileId = "skilled" });
-            this.AssertSuccess(bot);
-        }
-
-        using var start = await this.SendAsync(HttpMethod.Post, setup.Root + "/start", setup.Host);
-        Assert.Equal(HttpStatusCode.Conflict, start.StatusCode);
-        var message = await start.Content.ReadAsStringAsync();
-        Assert.Contains("human is required at each table", message, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("autonomous all-bot tables", message, StringComparison.OrdinalIgnoreCase);
-    }
-
     private async Task<SimulationSetup> CreateAndStartAsync(
-        TeamMatchSimulationScenario scenario)
+        TeamMatchSimulationScenario scenario,
+        bool useV2)
     {
-        var setup = await this.CreateLobbyAsync(scenario);
+        var setup = await this.CreateLobbyAsync(scenario, useV2);
         var humanSeats = scenario.HumanSeats();
         Assert.Equal(scenario.HumanCount, humanSeats.Count);
-        Assert.All(new[] { 1, 2 }, table => Assert.Contains(humanSeats, human => human.Table == table));
+        if (scenario.HumanCount > 1)
+        {
+            Assert.All(
+                new[] { 1, 2 },
+                table => Assert.Contains(humanSeats, human => human.Table == table));
+        }
 
         var participants = new List<TeamMatchParticipant>
         {
@@ -153,20 +167,41 @@ internal sealed class TeamMatchHttpSimulator
         {
             var seat = humanSeats[index];
             var user = $"{setup.Host}-human-{index}";
-            using var join = await this.SendAsync(
-                HttpMethod.Post,
-                setup.Root + "/join",
-                user,
-                new
-                {
-                    invitationCode = setup.InvitationCode,
-                    table = seat.Table,
-                    seat = seat.Seat,
-                });
+            using var join = useV2
+                ? await this.SendAsync(
+                    HttpMethod.Post,
+                    "/api/team-matches/v2/invitations/redeem",
+                    user,
+                    new
+                    {
+                        pin = setup.InvitationCode,
+                        table = seat.Table,
+                        seat = seat.Seat,
+                    })
+                : await this.SendAsync(
+                    HttpMethod.Post,
+                    setup.Root + "/join",
+                    user,
+                    new
+                    {
+                        invitationCode = setup.InvitationCode,
+                        table = seat.Table,
+                        seat = seat.Seat,
+                    });
             this.AssertSuccess(join);
-            var joined = await this.ReadRequiredAsync<TeamMatchLobbyDto>(join);
-            Assert.Equal(seat.Table, joined.YourSeat.Table);
-            Assert.Equal(seat.Seat, joined.YourSeat.Seat);
+            if (useV2)
+            {
+                var joined = await this.ReadRequiredAsync<TeamMatchV2LobbyResponse>(join);
+                Assert.Equal(seat.Table, joined.YourSeat.Table);
+                Assert.Equal(seat.Seat, joined.YourSeat.Seat);
+            }
+            else
+            {
+                var joined = await this.ReadRequiredAsync<TeamMatchLobbyDto>(join);
+                Assert.Equal(seat.Table, joined.YourSeat.Table);
+                Assert.Equal(seat.Seat, joined.YourSeat.Seat);
+            }
+
             participants.Add(new TeamMatchParticipant(user, seat.Table, seat.Seat));
         }
 
@@ -183,24 +218,49 @@ internal sealed class TeamMatchHttpSimulator
 
         using var start = await this.SendAsync(HttpMethod.Post, setup.Root + "/start", setup.Host);
         this.AssertSuccess(start);
-        var lobby = await this.ReadRequiredAsync<TeamMatchLobbyDto>(start);
-        Assert.True(lobby.IsStarted);
-        Assert.Equal(8, lobby.Seats.Count(seat => seat.IsOccupied));
-        Assert.Equal(8 - scenario.HumanCount, lobby.Seats.Count(seat => seat.BotProfileId != null));
-        Assert.Equal(scenario.HumanCount, lobby.Seats.Count(seat => seat.BotProfileId == null));
+        if (useV2)
+        {
+            var lobby = await this.ReadRequiredAsync<TeamMatchV2LobbyResponse>(start);
+            Assert.True(lobby.IsStarted);
+            Assert.Equal(TeamMatchV2LifecycleState.Started, lobby.LifecycleState);
+            Assert.Equal(8, lobby.Seats.Count(seat => seat.IsOccupied));
+            Assert.Equal(
+                8 - scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId != null));
+            Assert.Equal(
+                scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId == null));
+        }
+        else
+        {
+            var lobby = await this.ReadRequiredAsync<TeamMatchLobbyDto>(start);
+            Assert.True(lobby.IsStarted);
+            Assert.Equal(8, lobby.Seats.Count(seat => seat.IsOccupied));
+            Assert.Equal(
+                8 - scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId != null));
+            Assert.Equal(
+                scenario.HumanCount,
+                lobby.Seats.Count(seat => seat.BotProfileId == null));
+        }
+
         setup.Participants = participants;
         setup.Scenario = scenario;
+        setup.Coordinator = this.coordinator(setup.MatchId);
+        Assert.NotNull(setup.Coordinator);
         setup.Snapshots = await this.RefreshSnapshotsAsync(setup);
         await this.AssertPrivateLobbySurfaceAsync(setup);
         return setup;
     }
 
-    private async Task<SimulationSetup> CreateLobbyAsync(TeamMatchSimulationScenario scenario)
+    private async Task<SimulationSetup> CreateLobbyAsync(
+        TeamMatchSimulationScenario scenario,
+        bool useV2)
     {
-        var host = $"a10-6-{scenario.Name}-{Guid.NewGuid():N}";
+        var host = $"a10-{(useV2 ? "7" : "6")}-{scenario.Name}-{Guid.NewGuid():N}";
         using var created = await this.SendAsync(
             HttpMethod.Post,
-            "/api/team-matches",
+            useV2 ? "/api/team-matches/v2" : "/api/team-matches",
             host,
             new
             {
@@ -211,6 +271,26 @@ internal sealed class TeamMatchHttpSimulator
                 organizerSeat = PlayerPosition.South,
             });
         Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        if (useV2)
+        {
+            var v2Response =
+                await this.ReadRequiredAsync<CreateTeamMatchV2Response>(created);
+            Assert.Equal(scenario.ScheduledDeals, v2Response.Lobby.ScheduledDeals);
+            Assert.Equal(scenario.BarometerEnabled, v2Response.Lobby.BarometerEnabled);
+            Assert.False(string.IsNullOrWhiteSpace(v2Response.Pin));
+            Assert.False(string.IsNullOrWhiteSpace(v2Response.LinkToken));
+            Assert.Equal(1, v2Response.Lobby.YourSeat.Table);
+            Assert.Equal(PlayerPosition.South, v2Response.Lobby.YourSeat.Seat);
+            return new SimulationSetup(
+                host,
+                v2Response.Pin,
+                "/api/team-matches/v2/" + v2Response.Lobby.MatchId)
+            {
+                LinkToken = v2Response.LinkToken,
+                UseV2 = true,
+            };
+        }
+
         var response = await this.ReadRequiredAsync<CreateTeamMatchResponse>(created);
         Assert.Equal(scenario.ScheduledDeals, response.Lobby.ScheduledDeals);
         Assert.Equal(scenario.BarometerEnabled, response.Lobby.BarometerEnabled);
@@ -232,7 +312,7 @@ internal sealed class TeamMatchHttpSimulator
         var guard = 0;
         while (true)
         {
-            Assert.True(++guard <= 500, $"Table {table} did not finish deal {dealNumber}.");
+            Assert.True(++guard <= 2_000, $"Table {table} did not finish deal {dealNumber}.");
             var snapshots = await this.RefreshSnapshotsAsync(setup, table);
             var current = snapshots.SingleOrDefault(
                 participant => participant.Value.Table == table
@@ -247,14 +327,15 @@ internal sealed class TeamMatchHttpSimulator
 
             if (current.Key == null || current.Value == null)
             {
-                throw new InvalidOperationException(
-                    $"No authenticated human can advance table {table}.");
+                await Task.Delay(10);
+                continue;
             }
 
             var action = this.ChooseAction(current.Value, dealNumber, counters);
             var request = new TeamMatchHumanActionRequest(
                 current.Value.Revision,
-                $"a10-6-{setup.MatchKey}-d{dealNumber}-t{table}-m{guard}",
+                $"{(setup.UseV2 ? "a10-7" : "a10-6")}-{setup.MatchKey}"
+                    + $"-d{dealNumber}-t{table}-m{guard}",
                 action.Request);
             using var response = await this.SendAsync(
                 HttpMethod.Post,
@@ -267,6 +348,46 @@ internal sealed class TeamMatchHttpSimulator
             Assert.False(after.IsPaused);
             Assert.True(after.Revision >= current.Value.Revision);
             Assert.NotEqual(HttpStatusCode.TooManyRequests, response.StatusCode);
+        }
+    }
+
+    private async Task WaitForAutonomousTableAsync(
+        SimulationSetup setup,
+        int table,
+        int dealNumber)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (setup.Coordinator!.GetRoundsPlayed(table) < dealNumber
+            && !setup.Coordinator.IsFinished)
+        {
+            timeout.Token.ThrowIfCancellationRequested();
+            await Task.Delay(10, timeout.Token);
+        }
+
+        Assert.True(
+            setup.Coordinator.GetRoundsPlayed(table) >= dealNumber,
+            $"Autonomous table {table} did not finish deal {dealNumber}.");
+    }
+
+    private async Task AssertUnpairedResultsAsync(
+        SimulationSetup setup,
+        IReadOnlyList<ExpectedComparedDeal> expected)
+    {
+        using var response = await this.SendAsync(
+            HttpMethod.Get,
+            setup.Root + "/results",
+            setup.Host);
+        var results = await this.ReadRequiredAsync<TeamMatchResultsView>(response);
+        if (setup.Scenario.BarometerEnabled)
+        {
+            this.AssertRows(results.ComparedDeals, expected);
+            Assert.False(results.IsMatchComplete);
+        }
+        else
+        {
+            Assert.Null(results.Team1TotalPoints);
+            Assert.Empty(results.ComparedDeals);
+            Assert.False(results.IsMatchComplete);
         }
     }
 
@@ -351,6 +472,23 @@ internal sealed class TeamMatchHttpSimulator
             Assert.Equal(expected.Count, snapshot.State.PreviousRounds.Count));
         Assert.True(counters.Bids > 0);
         Assert.True(counters.Cards > 0);
+        var table1Audit = setup.Coordinator!.GetRoundsForAudit(1);
+        var table2Audit = setup.Coordinator.GetRoundsForAudit(2);
+        Assert.Equal(expected.Count, table1Audit.Count);
+        Assert.Equal(expected.Count, table2Audit.Count);
+        for (var index = 0; index < expected.Count; index++)
+        {
+            Assert.Equal(table1Audit[index].FirstToPlay, table2Audit[index].FirstToPlay);
+            Assert.Equal(table1Audit[index].Deal, table2Audit[index].Deal);
+            var expectedFirstToPlay = (index % 4) switch
+            {
+                0 => PlayerPosition.South,
+                1 => PlayerPosition.East,
+                2 => PlayerPosition.North,
+                _ => PlayerPosition.West,
+            };
+            Assert.Equal(expectedFirstToPlay, table1Audit[index].FirstToPlay);
+        }
 
         using var response = await this.SendAsync(
             HttpMethod.Get,
@@ -378,6 +516,17 @@ internal sealed class TeamMatchHttpSimulator
             table => table.GetProperty("isFinished").GetBoolean()));
         Assert.Equal(0, overview.GetProperty("tables").EnumerateArray()
             .Count(table => table.GetProperty("isPaused").GetBoolean()));
+        if (setup.UseV2)
+        {
+            using var completedLobby = await this.SendAsync(
+                HttpMethod.Get,
+                setup.Root,
+                setup.Host);
+            var lobby = await this.ReadRequiredAsync<TeamMatchV2LobbyResponse>(
+                completedLobby);
+            Assert.True(lobby.IsStarted);
+            Assert.Equal(TeamMatchV2LifecycleState.Completed, lobby.LifecycleState);
+        }
     }
 
     private async Task AssertPrivateLobbySurfaceAsync(SimulationSetup setup)
@@ -391,7 +540,34 @@ internal sealed class TeamMatchHttpSimulator
             var json = await response.Content.ReadAsStringAsync();
             Assert.DoesNotContain("\"userId\"", json, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(setup.InvitationCode, json, StringComparison.Ordinal);
+            if (setup.LinkToken is not null)
+            {
+                Assert.DoesNotContain(setup.LinkToken, json, StringComparison.Ordinal);
+            }
+
             Assert.DoesNotContain("\"hand\"", json, StringComparison.OrdinalIgnoreCase);
+            if (setup.UseV2)
+            {
+                var lobby = this.ReadRequiredJson<TeamMatchV2LobbyResponse>(json);
+                Assert.Single(lobby.Seats.Where(seat => seat.IsYou));
+                Assert.True(lobby.Seats.Single(seat => seat.IsYou).IsHost
+                    == (participant.UserId == setup.Host));
+            }
+        }
+
+        if (setup.UseV2)
+        {
+            var outsider = setup.Host + "-outsider";
+            using var lobby = await this.SendAsync(
+                HttpMethod.Get,
+                setup.Root,
+                outsider);
+            Assert.Equal(HttpStatusCode.NotFound, lobby.StatusCode);
+            using var game = await this.SendAsync(
+                HttpMethod.Get,
+                setup.Root + "/game",
+                outsider);
+            Assert.Equal(HttpStatusCode.NotFound, game.StatusCode);
         }
     }
 
@@ -435,7 +611,7 @@ internal sealed class TeamMatchHttpSimulator
             var snapshot = await this.ReadRequiredAsync<TeamMatchGameSnapshotDto>(response);
             Assert.Equal(participant.Table, snapshot.Table);
             Assert.Equal(participant.Seat, snapshot.YourSeat);
-            Assert.Equal(setup.Root["/api/team-matches/".Length..], snapshot.MatchId);
+            Assert.Equal(setup.MatchId, snapshot.MatchId);
             Assert.NotEqual(HttpStatusCode.TooManyRequests, response.StatusCode);
             Assert.True(snapshot.State.Hand.Count <= 8);
             Assert.All(snapshot.State.Hand, card =>
@@ -467,6 +643,18 @@ internal sealed class TeamMatchHttpSimulator
 
     private RoundSummaryDto Round(SimulationSetup setup, int table, int dealNumber)
     {
+        if (!setup.Snapshots.Values.Any(snapshot => snapshot.Table == table))
+        {
+            var view = setup.Coordinator!.GetSeatView(
+                table,
+                PlayerPosition.South);
+            var state = ApiMapper.ToState(
+                setup.MatchId,
+                new Dictionary<string, string>(),
+                view);
+            return state.PreviousRounds[dealNumber - 1];
+        }
+
         var rounds = setup.Snapshots.Values
             .Where(snapshot => snapshot.Table == table)
             .Select(snapshot => snapshot.State.PreviousRounds[dealNumber - 1])
@@ -478,10 +666,20 @@ internal sealed class TeamMatchHttpSimulator
     }
 
     private void AssertIdenticalBoard(
+        SimulationSetup setup,
         RoundSummaryDto table1,
         RoundSummaryDto table2,
-        int dealNumber)
+        int dealNumber,
+        bool autonomousTable)
     {
+        if (autonomousTable)
+        {
+            var board = setup.Coordinator!.GetBoardForAudit(dealNumber);
+            Assert.Equal(32, board.Count);
+            Assert.Equal(32, board.Distinct().Count());
+            return;
+        }
+
         Assert.Equal(8, table1.Tricks.Count);
         Assert.Equal(8, table2.Tricks.Count);
         var hands1 = this.HandsBySeat(table1);
@@ -580,7 +778,13 @@ internal sealed class TeamMatchHttpSimulator
         string InvitationCode,
         string Root)
     {
+        public TeamMatchCoreCoordinator? Coordinator { get; set; }
+
+        public string? LinkToken { get; init; }
+
         public string MatchKey { get; } = Root[(Root.LastIndexOf('/') + 1)..];
+
+        public string MatchId => this.MatchKey;
 
         public IReadOnlyList<TeamMatchParticipant> Participants { get; set; } =
             Array.Empty<TeamMatchParticipant>();
@@ -589,6 +793,8 @@ internal sealed class TeamMatchHttpSimulator
             new();
 
         public TeamMatchSimulationScenario Scenario { get; set; } = null!;
+
+        public bool UseV2 { get; init; }
     }
 
     private sealed record TeamMatchParticipant(

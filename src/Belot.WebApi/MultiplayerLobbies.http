@@ -3,6 +3,58 @@
 @lobbyId = <room id returned by create>
 @invitationCode = <invitation code returned by create>
 
+### Version 2 (enable and configure invitations and maintenance first)
+POST {{baseUrl}}/api/multiplayer/v2/lobbies
+Authorization: Bearer {{accessToken}}
+
+### Redeem a PIN (alternatively use {"linkToken":"..."}; never put credentials in the URL)
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/redeem
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{ "pin": "123456" }
+
+### Read as an admitted member
+GET {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}
+Authorization: Bearer {{accessToken}}
+
+### Select a seat (use null to vacate)
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}/seat
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{ "seat": "North" }
+
+### Set your readiness
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}/ready
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{ "isReady": true }
+
+### Host: assign or change a bot (use null to remove)
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}/bot
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{ "seat": "East", "profileId": "random" }
+
+### Guest: leave the waiting lobby
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}/leave
+Authorization: Bearer {{accessToken}}
+
+### Host: cancel the waiting lobby
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}/cancel
+Authorization: Bearer {{accessToken}}
+
+### Host: regenerate and privately share the new credentials
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}/rotate
+Authorization: Bearer {{accessToken}}
+
+### Host: start; if automationPending is true, use the resume endpoint below
+POST {{baseUrl}}/api/multiplayer/v2/lobbies/{{lobbyId}}/start
+Authorization: Bearer {{accessToken}}
+
 ### Create a private lobby (host is assigned South)
 POST {{baseUrl}}/api/multiplayer/lobbies
 Authorization: Bearer {{accessToken}}

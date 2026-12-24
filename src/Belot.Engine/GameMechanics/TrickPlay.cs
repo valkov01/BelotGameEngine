@@ -30,7 +30,7 @@
 
         private readonly Bid contract;
 
-        private readonly PlayerPosition manualCardPlaySeats;
+        private readonly CardPlaySeats cardPlaySeats;
 
         private readonly List<Announce> announces;
 
@@ -67,12 +67,12 @@
             IList<Bid> bids,
             Bid contract,
             int hangingPoints = 0,
-            PlayerPosition manualCardPlaySeats = PlayerPosition.Unknown)
+            CardPlaySeats cardPlaySeats = null)
         {
             this.observers = observers;
             this.playerCards = playerCards;
             this.contract = contract;
-            this.manualCardPlaySeats = manualCardPlaySeats;
+            this.cardPlaySeats = cardPlaySeats;
             this.announces = new List<Announce>(12);
             this.southNorthTricks = new CardCollection();
             this.eastWestTricks = new CardCollection();
@@ -312,7 +312,8 @@
                 }
 
                 this.availableCards = ValidCardsService.GetValidCards(this.playerCards[index], this.contract.Type, this.trickActions);
-                if (this.availableCards.Count > 1 || (this.manualCardPlaySeats & this.current) != PlayerPosition.Unknown)
+                if (this.availableCards.Count > 1
+                    || (this.cardPlaySeats != null && this.cardPlaySeats.MustChoose(this.current, this.playerCards[index].Count)))
                 {
                     this.playContext.MyPosition = this.current;
                     this.playContext.MyCards = this.playerCards[index];

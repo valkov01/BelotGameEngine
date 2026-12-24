@@ -15,6 +15,27 @@
         /// <summary>Gets or sets the contract: its declarer and type (Pass for a passed-out deal).</summary>
         public Bid Contract { get; set; }
 
+        /// <summary>Gets or sets whether the contract was successful, unsuccessful, hanging or passed out.</summary>
+        public RoundContractOutcome ContractOutcome { get; set; }
+
+        /// <summary>Gets or sets South-North's points from scored announcements.</summary>
+        public int SouthNorthAnnouncePoints { get; set; }
+
+        /// <summary>Gets or sets East-West's points from scored announcements.</summary>
+        public int EastWestAnnouncePoints { get; set; }
+
+        /// <summary>Gets or sets South-North's trick points, including the last-trick bonus and no-trumps multiplier.</summary>
+        public int SouthNorthTrickPoints { get; set; }
+
+        /// <summary>Gets or sets East-West's trick points, including the last-trick bonus and no-trumps multiplier.</summary>
+        public int EastWestTrickPoints { get; set; }
+
+        /// <summary>Gets or sets South-North's capot bonus.</summary>
+        public int SouthNorthCapotPoints { get; set; }
+
+        /// <summary>Gets or sets East-West's capot bonus.</summary>
+        public int EastWestCapotPoints { get; set; }
+
         /// <summary>Gets or sets the game points South-North got from the deal.</summary>
         public int SouthNorthPoints { get; set; }
 

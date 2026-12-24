@@ -25,6 +25,9 @@
         /// <summary>Gets or sets whether it scored; null until known.</summary>
         public bool? IsScored { get; set; }
 
+        /// <summary>Gets or sets the points contributed to the completed deal; null until known.</summary>
+        public int? ScoredPoints { get; set; }
+
         /// <summary>Gets the points it is worth if it scores.</summary>
         public int Value => new Announce(this.Type, this.Card).Value;
     }

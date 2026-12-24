@@ -7,6 +7,7 @@ on:
     branches:
       - a02-multiplayer-foundation
       - feature/a10-team-matches-staging-integration
+      - feature/a10-6-team-match-test-simulator
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
@@ -18,6 +19,7 @@ on:
         options:
           - smoke-and-regressions
           - full-matrix
+          - full-v2-matrix
 
 permissions:
   contents: read
@@ -36,11 +38,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Seven four-deal Team Match smoke scenarios
+      - name: Eight four-deal Team Match smoke scenarios
         run: >-
           dotnet test src/Tests/Belot.WebApi.Tests/Belot.WebApi.Tests.csproj
           --configuration Release
-          --filter "Category=TeamMatchSmoke"
+          --filter "Category=TeamMatchSmoke|Category=TeamMatchFast"
           --logger "trx;LogFileName=a10-smoke.trx"
           --results-directory TestResults/A10Smoke
       - name: Existing Web API regression tests
@@ -48,7 +50,7 @@ jobs:
           dotnet test src/Tests/Belot.WebApi.Tests/Belot.WebApi.Tests.csproj
           --configuration Release
           --no-restore
-          --filter "FullyQualifiedName!~TeamMatchAutomatedSimulationTests"
+          --filter "FullyQualifiedName!~TeamMatchAutomatedSimulationTests&Category!=TeamMatchV2Matrix"
           --logger "trx;LogFileName=web-api-regression.trx"
           --results-directory TestResults/WebApi
       - name: Existing engine regression tests
@@ -73,3 +75,12 @@ jobs:
           && github.event.label.name == 'run-team-match-matrix')
     name: Full supported matrix
     uses: ./.github/workflows/a10-team-match-matrix.yml
+
+  full-v2-matrix:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.suite == 'full-v2-matrix')
+      || (github.event_name == 'pull_request'
+          && github.event.action == 'labeled'
+          && github.event.label.name == 'run-team-match-matrix')
+    name: Full supported V2 matrix
+    uses: ./.github/workflows/a10-team-match-v2-matrix.yml

@@ -51,30 +51,55 @@ internal static class TeamMatchHostEndpoints
     }
 
     private static IResult GetRemovalNotices(
-        string matchId, ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.GetRemovalNotices(matchId, UserId(caller)),
+        string matchId, ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.GetRemovalNotices(matchId, UserId(caller)),
             result => Results.Ok(result.Notices));
+    }
 
     private static IResult ListReplacementInvites(
         ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.ListInvitations(UserId(caller)), result => Results.Ok(result.Invitations));
+        Respond(rooms.ListLegacyInvitations(UserId(caller)), result => Results.Ok(result.Invitations));
 
     private static IResult AcceptReplacement(
         string matchId, string invitationId, ClaimsPrincipal caller,
-        TeamMatchLobbyService rooms) =>
-        Respond(
-            rooms.AcceptReplacement(matchId, UserId(caller), invitationId),
+        TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        if (bypass is not null)
+        {
+            return bypass;
+        }
+
+        return Respond(
+            rooms.AcceptReplacement(
+                matchId,
+                UserId(caller),
+                invitationId),
             result => Results.Ok(result.Lobby));
+    }
 
     private static IResult GetResults(
-        string matchId, ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.GetMemberResults(matchId, UserId(caller)),
+        string matchId, ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.GetMemberResults(matchId, UserId(caller)),
             result => Results.Ok(result.Results));
+    }
 
     private static async Task<IResult> GetOrganizer(
         string matchId, ClaimsPrincipal caller, TeamMatchLobbyService rooms,
         IProfileDisplayNameProvider profiles, CancellationToken cancellationToken)
     {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        if (bypass is not null)
+        {
+            return bypass;
+        }
+
         var result = rooms.GetOrganizerOverview(matchId, UserId(caller));
         if (result.Status != TeamMatchLobbyStatus.Success)
         {
@@ -104,46 +129,92 @@ internal static class TeamMatchHostEndpoints
 
     private static IResult ReportInactive(
         string matchId, TeamMatchInactivityReportRequest? request,
-        ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(
+        ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
             rooms.ReportInactive(matchId, UserId(caller), request),
             result => Results.Accepted(
-                $"/api/team-matches/{matchId}/organizer", result.Report));
+                $"/api/team-matches/{matchId}/organizer",
+                result.Report));
+    }
 
     private static IResult Kick(
         string matchId, KickTeamMatchPlayerRequest? request,
-        ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.Kick(matchId, UserId(caller), request),
+        ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.Kick(matchId, UserId(caller), request),
             result => Results.Ok(result.Lobby));
+    }
 
     private static IResult InviteReplacement(
         string matchId, InviteTeamMatchReplacementRequest? request,
-        ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.InviteReplacement(matchId, UserId(caller), request),
+        ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.InviteReplacement(
+                matchId,
+                UserId(caller),
+                request),
             result => Results.Ok(result.Invitation));
+    }
 
     private static IResult AssignReplacementBot(
         string matchId, AssignTeamMatchReplacementBotRequest? request,
-        ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.AssignReplacementBot(matchId, UserId(caller), request),
+        ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.AssignReplacementBot(
+                matchId,
+                UserId(caller),
+                request),
             result => Results.Ok(result.Lobby));
+    }
 
     private static IResult GetGame(
-        string matchId, int? afterSequence, ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.GetPrivateGame(matchId, UserId(caller), afterSequence),
+        string matchId,
+        int? afterSequence,
+        ClaimsPrincipal caller,
+        TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.GetPrivateGame(
+                matchId,
+                UserId(caller),
+                afterSequence),
             result => Results.Ok(result.Game));
+    }
 
     private static IResult SubmitAction(
         string matchId, TeamMatchHumanActionRequest? request,
-        ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.SubmitHumanAction(matchId, UserId(caller), request),
+        ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.SubmitHumanAction(
+                matchId,
+                UserId(caller),
+                request),
             result => Results.Ok(result.Game));
+    }
 
     private static IResult ResumeBots(
         string matchId, ResumeTeamMatchBotsRequest? request,
-        ClaimsPrincipal caller, TeamMatchLobbyService rooms) =>
-        Respond(rooms.ResumeAssignedBots(matchId, UserId(caller), request?.Table ?? 0),
+        ClaimsPrincipal caller, TeamMatchLobbyService rooms)
+    {
+        var bypass = RegistryManagedBypass(matchId, rooms);
+        return bypass ?? Respond(
+            rooms.ResumeAssignedBots(
+                matchId,
+                UserId(caller),
+                request?.Table ?? 0),
             _ => Results.Ok(new { Resumed = true }));
+    }
 
     private static IResult Respond(
         TeamMatchHostResult result, Func<TeamMatchHostResult, IResult> success) =>
@@ -160,4 +231,12 @@ internal static class TeamMatchHostEndpoints
 
     private static string UserId(ClaimsPrincipal caller) =>
         caller.FindFirst("sub")?.Value ?? string.Empty;
+
+    private static IResult? RegistryManagedBypass(
+        string matchId,
+        TeamMatchLobbyService rooms) =>
+        !rooms.Exists(matchId) || rooms.IsRegistryManaged(matchId)
+            ? Results.NotFound(new ApiError(
+                "Team Match not found."))
+            : null;
 }

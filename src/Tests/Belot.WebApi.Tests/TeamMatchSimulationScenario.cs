@@ -24,7 +24,7 @@ public sealed record TeamMatchSimulationScenario(
     public static IEnumerable<object[]> Extended => HumanCounts
         .SelectMany(count => Enumerable.Range(5, 15).Select(deals => Scenario(count, deals)));
 
-    public static IEnumerable<object[]> DeferredAllBotTables =>
+    public static IEnumerable<object[]> AutonomousAllBotTables =>
         Enumerable.Range(4, 17).Select(deals => new object[]
         {
             new TeamMatchSimulationScenario(
@@ -34,6 +34,27 @@ public sealed record TeamMatchSimulationScenario(
                 deals % 2 == 0,
                 SeedFor(1, deals)),
         });
+
+    public static IEnumerable<object[]> V2Gameplay =>
+        new[] { 1, 2, 8 }.SelectMany(humans =>
+            new[] { false, true }.Select(barometer =>
+                new object[]
+                {
+                    new TeamMatchSimulationScenario(
+                        humans,
+                        4,
+                        humans % 4,
+                        barometer,
+                        SeedFor(humans, 4)),
+                }));
+
+    public static IEnumerable<object[]> V2Boundary =>
+        Enumerable.Range(1, 8).SelectMany(humans =>
+            new[] { 4, 20 }.Select(deals => Scenario(humans, deals)));
+
+    public static IEnumerable<object[]> V2Interior =>
+        Enumerable.Range(1, 8).SelectMany(humans =>
+            Enumerable.Range(5, 15).Select(deals => Scenario(humans, deals)));
 
     public static IReadOnlyList<TeamMatchSimulationScenario> All =>
         HumanCounts.Select(count => Create(count, 4))

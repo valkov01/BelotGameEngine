@@ -79,13 +79,19 @@ internal sealed record MultiplayerGameServiceResult(
     MultiplayerGameSnapshotDto? Snapshot = null,
     MultiplayerGameActionResponse? ActionResponse = null,
     long? CurrentRevision = null,
-    string? Error = null);
+    string? Error = null,
+    bool AutomationPending = false);
 
 internal interface IMultiplayerGameService
 {
     bool IsGameAvailable(string roomId);
 
     Task<MultiplayerGameServiceResult> StartAsync(
+        ClaimsPrincipal caller,
+        string roomId,
+        CancellationToken cancellationToken);
+
+    Task<MultiplayerGameServiceResult> StartPrestartAsync(
         ClaimsPrincipal caller,
         string roomId,
         CancellationToken cancellationToken);
@@ -184,6 +190,21 @@ internal sealed class MultiplayerGameStore : IMultiplayerGameRevisionProvider
         }
     }
 
+    internal IReadOnlyList<ActiveMultiplayerGame> PendingCompletionBatch(string? afterGameId, int maximum)
+    {
+        lock (this.sync)
+        {
+            var pending = this.games.Values
+                .Where(game => game.CompletedAtUnixMilliseconds > 0 && game.CompletionReleasePending)
+                .OrderBy(game => game.GameId, StringComparer.Ordinal)
+                .ToArray();
+            return pending.Where(game => string.CompareOrdinal(game.GameId, afterGameId) > 0)
+                .Concat(pending.Where(game => string.CompareOrdinal(game.GameId, afterGameId) <= 0))
+                .Take(maximum)
+                .ToArray();
+        }
+    }
+
     private void RemoveExpiredCompletedGames()
     {
         this.RemoveExpiredCompletedGames(DateTimeOffset.UtcNow);
@@ -197,7 +218,7 @@ internal sealed class MultiplayerGameStore : IMultiplayerGameRevisionProvider
             foreach (var (gameId, game) in this.games)
             {
                 var completedAt = game.CompletedAtUnixMilliseconds;
-                if (completedAt > 0
+                if (completedAt > 0 && !game.CompletionReleasePending
                     && nowMilliseconds - completedAt >= this.completedRetention.TotalMilliseconds)
                 {
                     ((ICollection<KeyValuePair<string, ActiveMultiplayerGame>>)this.games)
@@ -240,9 +261,19 @@ internal sealed class ActiveMultiplayerGame
 
     public Dictionary<string, IdempotencyRecord> IdempotencyRecords { get; } = new(StringComparer.Ordinal);
 
+    public IdempotencyRecord? InitialAutomation { get; set; }
+
+    public bool RequiresCompletionRelease { get; set; }
+
     private long completedAtUnixMilliseconds;
 
+    private int completionReleased;
+
+    public bool CompletionReleasePending => this.RequiresCompletionRelease && Volatile.Read(ref this.completionReleased) == 0;
+
     public long CompletedAtUnixMilliseconds => Interlocked.Read(ref this.completedAtUnixMilliseconds);
+
+    public void MarkCompletionReleased() => Volatile.Write(ref this.completionReleased, 1);
 
     public void MarkCompleted() =>
         Interlocked.CompareExchange(
@@ -275,27 +306,188 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
 
     private readonly IMultiplayerRoomRepository rooms;
 
+    private readonly IMultiplayerPrestartRepository prestartRooms;
+
     private readonly MultiplayerGameStore games;
 
     private readonly ILogger<MultiplayerGameService> logger;
 
     private readonly IMultiplayerRealtimePublisher realtime;
 
+    private readonly Func<ICoordinatedMultiplayerStart> coordinatedStart;
+
+    private readonly Func<ICoordinatedMultiplayerCompletion> coordinatedCompletion;
+
+    private readonly Func<MultiplayerRoom, ActiveMultiplayerGame> createGame;
+
     private readonly SemaphoreSlim startGate = new(1, 1);
 
     public MultiplayerGameService(
         IMultiplayerRoomRepository rooms,
+        IMultiplayerPrestartRepository prestartRooms,
         MultiplayerGameStore games,
         ILogger<MultiplayerGameService> logger,
-        IMultiplayerRealtimePublisher realtime)
+        IMultiplayerRealtimePublisher realtime,
+        Func<ICoordinatedMultiplayerStart> coordinatedStart,
+        Func<ICoordinatedMultiplayerCompletion> coordinatedCompletion,
+        Func<MultiplayerRoom, ActiveMultiplayerGame>? createGame = null)
     {
         this.rooms = rooms;
+        this.prestartRooms = prestartRooms;
         this.games = games;
         this.logger = logger;
         this.realtime = realtime;
+        this.coordinatedStart = coordinatedStart;
+        this.coordinatedCompletion = coordinatedCompletion;
+        this.createGame = createGame ?? CreateGame;
     }
 
     public bool IsGameAvailable(string roomId) => this.games.Find(roomId) is not null;
+
+    public async Task<MultiplayerGameServiceResult> StartPrestartAsync(
+        ClaimsPrincipal caller,
+        string roomId,
+        CancellationToken cancellationToken)
+    {
+        if (!TryGetUserId(caller, out var userId))
+        {
+            return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Unauthorized);
+        }
+
+        await this.startGate.WaitAsync(cancellationToken);
+        try
+        {
+            var existing = await this.prestartRooms.FindPrestartAsync(roomId, cancellationToken);
+            if (existing is null)
+            {
+                return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.NotFound);
+            }
+
+            if (!string.Equals(existing.HostUserId, userId, StringComparison.Ordinal))
+            {
+                return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Forbidden);
+            }
+
+            if (existing.Status == MultiplayerRoomStatus.Started)
+            {
+                var existingGame = this.games.Find(roomId);
+                if (existingGame is null)
+                {
+                    return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Gone, Error: "The in-memory match is unavailable after a process restart.");
+                }
+
+                await existingGame.Gate.WaitAsync(cancellationToken);
+                try
+                {
+                    return new MultiplayerGameServiceResult(
+                        MultiplayerGameServiceStatus.Success,
+                        MultiplayerPrestartRules.ToGameplayRoom(existing),
+                        AutomationPending: existingGame.InitialAutomation?.AutomationPending == true);
+                }
+                finally
+                {
+                    existingGame.Gate.Release();
+                }
+            }
+
+            if (!this.games.HasCapacity)
+            {
+                return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Unavailable, Error: "The multiplayer game capacity has been reached.");
+            }
+
+            var coordinator = this.coordinatedStart();
+            var begin = await coordinator.BeginAsync(roomId, userId, cancellationToken);
+            if (begin.Status != PrestartRoomStatus.Success || begin.Room is null || begin.Lease is null)
+            {
+                return new MultiplayerGameServiceResult(
+                    begin.Status == PrestartRoomStatus.NotFound ? MultiplayerGameServiceStatus.NotFound
+                    : begin.Status == PrestartRoomStatus.NotHost ? MultiplayerGameServiceStatus.Forbidden
+                    : MultiplayerGameServiceStatus.Conflict,
+                    Error: $"The lobby cannot start: {begin.Status}.");
+            }
+
+            ActiveMultiplayerGame? active = null;
+            var added = false;
+            var completed = false;
+            try
+            {
+                active = this.createGame(MultiplayerPrestartRules.ToGameplayRoom(begin.Room));
+                active.RequiresCompletionRelease = true;
+                added = this.games.TryAdd(active);
+                if (!added)
+                {
+                    return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Unavailable, Error: "The multiplayer game capacity has been reached.");
+                }
+
+                await active.Gate.WaitAsync(CancellationToken.None);
+                try
+                {
+                    if (!active.Match.IsFinished && active.Players[active.Match.ToMove.Index()] is not null)
+                    {
+                        var hostSeat = active.Room.Members.Single(member => member.IsHost).Seat;
+                        active.InitialAutomation = new IdempotencyRecord(
+                            userId,
+                            hostSeat,
+                            string.Empty,
+                            CreateActionResponse(active, hostSeat, Array.Empty<PublicGameEventDto>()),
+                            true);
+                    }
+
+                    var finish = await coordinator.FinishAsync(begin.Lease, true, CancellationToken.None);
+                    if (finish.Status != PrestartRoomStatus.Success || finish.Room is null)
+                    {
+                        return new MultiplayerGameServiceResult(MultiplayerGameServiceStatus.Conflict, Error: "The lobby start could not be completed.");
+                    }
+
+                    completed = true;
+                    active.Room = MultiplayerPrestartRules.ToGameplayRoom(finish.Room);
+                    if (active.InitialAutomation is { } initial)
+                    {
+                        var automation = await this.ContinueAutomaticMovesAsync(active, initial.SubmittingSeat, initial, null, 0);
+                        if (automation.Status != MultiplayerGameServiceStatus.Success)
+                        {
+                            this.logger.LogWarning("Multiplayer game {GameId} started with automatic moves pending.", roomId);
+                        }
+                    }
+
+                    return new MultiplayerGameServiceResult(
+                        MultiplayerGameServiceStatus.Success, active.Room,
+                        AutomationPending: active.InitialAutomation?.AutomationPending == true);
+                }
+                finally
+                {
+                    active.Gate.Release();
+                }
+            }
+            finally
+            {
+                if (!completed)
+                {
+                    var state = await this.prestartRooms.FindPrestartAsync(roomId, CancellationToken.None);
+                    if (state?.Status != MultiplayerRoomStatus.Started)
+                    {
+                        if (added && active is not null)
+                        {
+                            this.games.Remove(roomId, active);
+                        }
+
+                        if (state?.Status == MultiplayerRoomStatus.Starting)
+                        {
+                            var rollback = await coordinator.FinishAsync(begin.Lease, false, CancellationToken.None);
+                            if (rollback.Status != PrestartRoomStatus.Success)
+                            {
+                                this.logger.LogWarning("The owned multiplayer start could not be rolled back: {Status}.", rollback.Status);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            this.startGate.Release();
+        }
+    }
 
     public async Task<MultiplayerGameServiceResult> StartAsync(
         ClaimsPrincipal caller,
@@ -411,6 +603,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         await game.Gate.WaitAsync(cancellationToken);
         try
         {
+            await this.TryReleaseCompletionAsync(game);
             var membership = access.Membership!;
             var state = ApiMapper.ToState(game.GameId, game.Bots, game.Match.GetView(membership.Seat));
             var cursor = this.realtime.GetGameCursor(game.GameId, game.Revision);
@@ -468,6 +661,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         await game.Gate.WaitAsync(cancellationToken);
         try
         {
+            await this.TryReleaseCompletionAsync(game);
             var userId = access.UserId
                 ?? throw new InvalidOperationException("An authorized multiplayer member has no authenticated user ID.");
             var membership = access.Membership!;
@@ -612,7 +806,10 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         await game.Gate.WaitAsync(cancellationToken);
         try
         {
-            var pending = game.IdempotencyRecords.Values.FirstOrDefault(record => record.AutomationPending);
+            await this.TryReleaseCompletionAsync(game);
+            var pending = game.InitialAutomation?.AutomationPending == true
+                ? game.InitialAutomation
+                : game.IdempotencyRecords.Values.FirstOrDefault(record => record.AutomationPending);
             if (pending is null)
             {
                 return new MultiplayerAutomationServiceResult(
@@ -693,6 +890,11 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
                     Error: "The human action was accepted, but an automatic player's action was rejected. Retry the same idempotency key to continue.");
             }
 
+            if (match.IsFinished)
+            {
+                game.MarkCompleted();
+            }
+
             var botAfter = match.GetView(botSeat);
             events.AddRange(GameEventProjector.Project(
                 botBefore,
@@ -710,6 +912,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         if (match.IsFinished)
         {
             game.MarkCompleted();
+            await this.TryReleaseCompletionAsync(game);
         }
 
         record.Response = CreateActionResponse(game, submittingSeat, events);
@@ -727,6 +930,35 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         return new MultiplayerGameServiceResult(
             MultiplayerGameServiceStatus.Success,
             ActionResponse: record.Response);
+    }
+
+    private async Task TryReleaseCompletionAsync(ActiveMultiplayerGame game)
+    {
+        if (!game.Match.IsFinished || game.Match.IsStopped || !game.CompletionReleasePending)
+        {
+            return;
+        }
+
+        try
+        {
+            var status = await this.coordinatedCompletion().CompleteAsync(game, CancellationToken.None);
+            if (status == PrestartRoomStatus.Success)
+            {
+                game.MarkCompletionReleased();
+            }
+            else
+            {
+                this.logger.LogError("Completed multiplayer reservation release failed with status {Status} for game {GameId}.", status, game.GameId);
+            }
+        }
+        catch (LobbyInvitationStorageException exception)
+        {
+            this.logger.LogError(exception, "Completed multiplayer reservation release failed for game {GameId}; it will be retried.", game.GameId);
+        }
+        catch (LobbyInvitationConfigurationException exception)
+        {
+            this.logger.LogError(exception, "Completed multiplayer reservation release is not configured for game {GameId}; it will be retried.", game.GameId);
+        }
     }
 
     private async Task PublishEventsSafelyAsync(
@@ -793,6 +1025,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
     private static ActiveMultiplayerGame CreateGame(MultiplayerRoom room)
     {
         var players = new IPlayer?[4];
+        var humanSeats = PlayerPosition.Unknown;
         var bots = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var seat in room.Seats)
         {
@@ -803,6 +1036,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
                     throw new InvalidOperationException($"Human seat {seat.Position} also has a bot profile.");
                 }
 
+                humanSeats |= seat.Position;
                 continue;
             }
 
@@ -816,6 +1050,7 @@ internal sealed class MultiplayerGameService : IMultiplayerGameService
         {
             FirstToPlay = PlayerPosition.South,
             RecordHistory = true,
+            HumanSeats = humanSeats,
         });
         match.Start();
         return new ActiveMultiplayerGame(room.RoomId, room, match, bots, players);

@@ -42,6 +42,14 @@
         /// </summary>
         public Func<int, IReadOnlyList<Card>> DealOrderProvider { get; set; }
 
+        /// <summary>
+        /// Gets or sets the seats controlled by people (a seat flag set, as in
+        /// <see cref="PlayerPosition.SouthNorthTeam"/>). The match waits for such a seat's card
+        /// even when only one is legal, unless it is the seat's last card; seats not listed (bots)
+        /// play a forced card automatically. Change it later with <see cref="BelotMatch.SetHumanSeats"/>.
+        /// </summary>
+        public PlayerPosition HumanSeats { get; set; }
+
         /// <summary>Gets or sets the UI seats that must explicitly play even a single legal card.</summary>
         internal PlayerPosition ManualCardPlaySeats { get; set; }
     }
